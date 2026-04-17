@@ -237,6 +237,116 @@ pub fn parseHeader(bytes: []const u8) ParseError!Ehdr {
     return ehdr;
 }
 
+// -- Section view ----------------------------------------------------------
+
+/// A decoded section header paired with a byte-slice view into the file
+/// buffer. `bytes` aliases the original input for SHT_PROGBITS / SHT_RELA /
+/// SHT_SYMTAB / SHT_STRTAB sections and is an empty slice for SHT_NOBITS.
+pub const Section = struct {
+    /// Resolved section name from the section-header string table. Points
+    /// into the input buffer; lifetime equals the input.
+    name: []const u8,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+    /// Raw section contents. Empty for SHT_NOBITS.
+    bytes: []const u8,
+};
+
+/// Look up a null-terminated string at `offset` inside a string-table
+/// section. Returns an error if the offset is out of range or the string
+/// is unterminated.
+pub fn stringAt(strtab: []const u8, offset: u32) ParseError![]const u8 {
+    if (offset >= strtab.len) return ParseError.BadStringOffset;
+    const slice = strtab[offset..];
+    const end = std.mem.indexOfScalar(u8, slice, 0) orelse
+        return ParseError.BadStringOffset;
+    return slice[0..end];
+}
+
+/// Parse the section header table into a freshly allocated slice of
+/// `Section`. Section `bytes` fields alias the input buffer; do not free
+/// them individually. The returned slice itself must be freed by the
+/// caller (or via `ObjectFile.deinit`).
+pub fn parseSections(
+    allocator: Allocator,
+    bytes: []const u8,
+    ehdr: Ehdr,
+) (ParseError || Allocator.Error)![]Section {
+    if (ehdr.e_shnum == 0) return allocator.alloc(Section, 0);
+    if (ehdr.e_shentsize != @sizeOf(Shdr)) return ParseError.InvalidSectionTable;
+
+    const shoff = ehdr.e_shoff;
+    const n: usize = ehdr.e_shnum;
+    const table_end_u64 = shoff + @as(u64, n) * @as(u64, @sizeOf(Shdr));
+    if (table_end_u64 > bytes.len) return ParseError.InvalidSectionTable;
+
+    // Decode each Shdr via @memcpy to dodge alignment UB.
+    const shdrs = try allocator.alloc(Shdr, n);
+    defer allocator.free(shdrs);
+    {
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const off: usize = @intCast(shoff + @as(u64, i) * @as(u64, @sizeOf(Shdr)));
+            @memcpy(std.mem.asBytes(&shdrs[i]), bytes[off..][0..@sizeOf(Shdr)]);
+        }
+    }
+
+    // Resolve the section-header string table (shstrtab) first.
+    if (ehdr.e_shstrndx >= n) return ParseError.InvalidSectionTable;
+    const shstrtab_shdr = shdrs[ehdr.e_shstrndx];
+    const shstrtab = try sectionViewFromShdr(bytes, shstrtab_shdr);
+
+    // Populate the Section slice.
+    const sections = try allocator.alloc(Section, n);
+    errdefer allocator.free(sections);
+
+    for (shdrs, 0..) |sh, i| {
+        const view = try sectionViewFromShdr(bytes, sh);
+        const name_res = stringAt(shstrtab, sh.sh_name);
+        const name: []const u8 = if (name_res) |resolved|
+            resolved
+        else |err| blk: {
+            // The SHN_UNDEF (index 0) entry may have sh_name == 0 pointing
+            // to an empty string; tolerate that and otherwise bubble up.
+            if (err == ParseError.BadStringOffset and i == 0 and sh.sh_name == 0) {
+                break :blk @as([]const u8, "");
+            }
+            return err;
+        };
+        sections[i] = .{
+            .name = name,
+            .sh_type = sh.sh_type,
+            .sh_flags = sh.sh_flags,
+            .sh_addr = sh.sh_addr,
+            .sh_offset = sh.sh_offset,
+            .sh_size = sh.sh_size,
+            .sh_link = sh.sh_link,
+            .sh_info = sh.sh_info,
+            .sh_addralign = sh.sh_addralign,
+            .sh_entsize = sh.sh_entsize,
+            .bytes = view,
+        };
+    }
+    return sections;
+}
+
+fn sectionViewFromShdr(bytes: []const u8, sh: Shdr) ParseError![]const u8 {
+    if (sh.sh_type == SHT_NOBITS or sh.sh_size == 0) {
+        return bytes[0..0];
+    }
+    const start = sh.sh_offset;
+    const end_u64 = start + sh.sh_size;
+    if (end_u64 > bytes.len) return ParseError.InvalidSectionTable;
+    return bytes[@intCast(start)..@intCast(end_u64)];
+}
+
 // -- Test helpers ----------------------------------------------------------
 
 /// Build a minimal valid Ehdr byte slice suitable for parseHeader tests.
@@ -458,4 +568,264 @@ test "parseHeader: truncated input" {
     const testing = std.testing;
     const short = [_]u8{ 0x7f, 'E', 'L', 'F' };
     try testing.expectError(ParseError.TruncatedInput, parseHeader(&short));
+}
+
+// ------------------------------------------------------------------
+// Fixture builder: a tiny, hand-assembled ET_REL/x86-64 object with:
+//   [0] SHN_UNDEF
+//   [1] .text        (SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR)
+//   [2] .data        (SHT_PROGBITS, SHF_ALLOC|SHF_WRITE)
+//   [3] .bss         (SHT_NOBITS,   SHF_ALLOC|SHF_WRITE)
+//   [4] .symtab      (SHT_SYMTAB)
+//   [5] .strtab      (SHT_STRTAB)
+//   [6] .rela.text   (SHT_RELA, sh_link=4, sh_info=1)
+//   [7] .shstrtab    (SHT_STRTAB)
+// ------------------------------------------------------------------
+
+/// Layout produced by `buildFixtureObject`: gives tests stable indices
+/// for poking at expected offsets.
+pub const FixtureLayout = struct {
+    bytes: []u8,
+    text_index: u16 = 1,
+    data_index: u16 = 2,
+    bss_index: u16 = 3,
+    symtab_index: u16 = 4,
+    strtab_index: u16 = 5,
+    rela_text_index: u16 = 6,
+    shstrtab_index: u16 = 7,
+};
+
+const fixture_text = [_]u8{ 0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, 0xc3 };
+const fixture_data = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
+
+fn buildFixtureObject(allocator: Allocator) !FixtureLayout {
+    // .shstrtab content: we need offsets for each name.
+    // Layout: \0 .text\0 .data\0 .bss\0 .symtab\0 .strtab\0 .rela.text\0 .shstrtab\0
+    const shstrtab_bytes =
+        "\x00" ++
+        ".text\x00" ++
+        ".data\x00" ++
+        ".bss\x00" ++
+        ".symtab\x00" ++
+        ".strtab\x00" ++
+        ".rela.text\x00" ++
+        ".shstrtab\x00";
+    const o_text: u32 = 1;
+    const o_data: u32 = 1 + 6;
+    const o_bss: u32 = 1 + 6 + 6;
+    const o_symtab: u32 = 1 + 6 + 6 + 5;
+    const o_strtab: u32 = 1 + 6 + 6 + 5 + 8;
+    const o_rela_text: u32 = 1 + 6 + 6 + 5 + 8 + 8;
+    const o_shstrtab: u32 = 1 + 6 + 6 + 5 + 8 + 8 + 11;
+
+    // .strtab content (symbol names): \0 _start\0 glob\0 undef\0
+    const strtab_bytes = "\x00_start\x00glob\x00undef\x00";
+    const sym_name_start: u32 = 1;
+    const sym_name_glob: u32 = 1 + 7;
+    const sym_name_undef: u32 = 1 + 7 + 5;
+
+    // Symbol table: [0] null, [1] SECTION .text, [2] FUNC _start (.text),
+    //               [3] OBJECT glob (.data), [4] NOTYPE undef (UND)
+    var syms = [_]Sym{
+        .{ .st_name = 0, .st_info = 0, .st_other = 0, .st_shndx = SHN_UNDEF, .st_value = 0, .st_size = 0 },
+        .{ .st_name = 0, .st_info = stInfo(STB_LOCAL, STT_SECTION), .st_other = 0, .st_shndx = 1, .st_value = 0, .st_size = 0 },
+        .{ .st_name = sym_name_start, .st_info = stInfo(STB_GLOBAL, STT_FUNC), .st_other = 0, .st_shndx = 1, .st_value = 0, .st_size = fixture_text.len },
+        .{ .st_name = sym_name_glob, .st_info = stInfo(STB_GLOBAL, STT_OBJECT), .st_other = 0, .st_shndx = 2, .st_value = 0, .st_size = 4 },
+        .{ .st_name = sym_name_undef, .st_info = stInfo(STB_GLOBAL, STT_NOTYPE), .st_other = 0, .st_shndx = SHN_UNDEF, .st_value = 0, .st_size = 0 },
+    };
+    const symtab_byte_len = syms.len * @sizeOf(Sym);
+
+    // One RELA entry: at .text offset 3, refer to symbol index 4 (undef)
+    // with R_X86_64_PC32, addend -4.
+    var relas = [_]Rela{
+        .{ .r_offset = 3, .r_info = relaInfo(4, R_X86_64_PC32), .r_addend = -4 },
+    };
+    const rela_byte_len = relas.len * @sizeOf(Rela);
+
+    // -- File layout -----------------------------------------------------
+    // Order: ehdr, .text, .data, .symtab, .strtab, .rela.text, .shstrtab, shdrs
+    const ehdr_size: u64 = @sizeOf(Ehdr);
+    const off_text: u64 = ehdr_size;
+    const off_data: u64 = off_text + fixture_text.len;
+    const off_symtab: u64 = off_data + fixture_data.len;
+    const off_strtab: u64 = off_symtab + symtab_byte_len;
+    const off_rela_text: u64 = off_strtab + strtab_bytes.len;
+    const off_shstrtab: u64 = off_rela_text + rela_byte_len;
+    var off_shdrs: u64 = off_shstrtab + shstrtab_bytes.len;
+    // Align shdrs to 8 bytes for cleanliness.
+    off_shdrs = std.mem.alignForward(u64, off_shdrs, 8);
+    const n_shdrs: u16 = 8;
+    const total: u64 = off_shdrs + @as(u64, n_shdrs) * @as(u64, @sizeOf(Shdr));
+
+    const buf = try allocator.alloc(u8, @intCast(total));
+    errdefer allocator.free(buf);
+    @memset(buf, 0);
+
+    // Ehdr
+    var ehdr = std.mem.zeroes(Ehdr);
+    ehdr.e_ident[EI_MAG0] = ELFMAG0;
+    ehdr.e_ident[EI_MAG1] = ELFMAG1;
+    ehdr.e_ident[EI_MAG2] = ELFMAG2;
+    ehdr.e_ident[EI_MAG3] = ELFMAG3;
+    ehdr.e_ident[EI_CLASS] = ELFCLASS64;
+    ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+    ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+    ehdr.e_type = ET_REL;
+    ehdr.e_machine = EM_X86_64;
+    ehdr.e_version = EV_CURRENT;
+    ehdr.e_ehsize = @sizeOf(Ehdr);
+    ehdr.e_shoff = off_shdrs;
+    ehdr.e_shentsize = @sizeOf(Shdr);
+    ehdr.e_shnum = n_shdrs;
+    ehdr.e_shstrndx = 7;
+    @memcpy(buf[0..@sizeOf(Ehdr)], std.mem.asBytes(&ehdr));
+
+    @memcpy(buf[@intCast(off_text)..][0..fixture_text.len], &fixture_text);
+    @memcpy(buf[@intCast(off_data)..][0..fixture_data.len], &fixture_data);
+    @memcpy(buf[@intCast(off_symtab)..][0..symtab_byte_len], std.mem.sliceAsBytes(syms[0..]));
+    @memcpy(buf[@intCast(off_strtab)..][0..strtab_bytes.len], strtab_bytes);
+    @memcpy(buf[@intCast(off_rela_text)..][0..rela_byte_len], std.mem.sliceAsBytes(relas[0..]));
+    @memcpy(buf[@intCast(off_shstrtab)..][0..shstrtab_bytes.len], shstrtab_bytes);
+
+    var shdrs = [_]Shdr{
+        // [0] SHN_UNDEF
+        std.mem.zeroes(Shdr),
+        // [1] .text
+        .{
+            .sh_name = o_text,
+            .sh_type = SHT_PROGBITS,
+            .sh_flags = SHF_ALLOC | SHF_EXECINSTR,
+            .sh_addr = 0,
+            .sh_offset = off_text,
+            .sh_size = fixture_text.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        // [2] .data
+        .{
+            .sh_name = o_data,
+            .sh_type = SHT_PROGBITS,
+            .sh_flags = SHF_ALLOC | SHF_WRITE,
+            .sh_addr = 0,
+            .sh_offset = off_data,
+            .sh_size = fixture_data.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        // [3] .bss (NOBITS)
+        .{
+            .sh_name = o_bss,
+            .sh_type = SHT_NOBITS,
+            .sh_flags = SHF_ALLOC | SHF_WRITE,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = 16,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        // [4] .symtab
+        .{
+            .sh_name = o_symtab,
+            .sh_type = SHT_SYMTAB,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = off_symtab,
+            .sh_size = symtab_byte_len,
+            .sh_link = 5, // link to .strtab
+            .sh_info = 2, // first non-local symbol index
+            .sh_addralign = 8,
+            .sh_entsize = @sizeOf(Sym),
+        },
+        // [5] .strtab
+        .{
+            .sh_name = o_strtab,
+            .sh_type = SHT_STRTAB,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = off_strtab,
+            .sh_size = strtab_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        // [6] .rela.text
+        .{
+            .sh_name = o_rela_text,
+            .sh_type = SHT_RELA,
+            .sh_flags = SHF_INFO_LINK,
+            .sh_addr = 0,
+            .sh_offset = off_rela_text,
+            .sh_size = rela_byte_len,
+            .sh_link = 4, // link to .symtab
+            .sh_info = 1, // applies to .text
+            .sh_addralign = 8,
+            .sh_entsize = @sizeOf(Rela),
+        },
+        // [7] .shstrtab
+        .{
+            .sh_name = o_shstrtab,
+            .sh_type = SHT_STRTAB,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = off_shstrtab,
+            .sh_size = shstrtab_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+    };
+    @memcpy(
+        buf[@intCast(off_shdrs)..][0 .. n_shdrs * @sizeOf(Shdr)],
+        std.mem.sliceAsBytes(shdrs[0..]),
+    );
+
+    return .{ .bytes = buf };
+}
+
+test "stringAt: resolves strings and rejects bad offsets" {
+    const testing = std.testing;
+    const strtab = "\x00hello\x00world\x00";
+    try testing.expectEqualStrings("hello", try stringAt(strtab, 1));
+    try testing.expectEqualStrings("world", try stringAt(strtab, 7));
+    try testing.expectEqualStrings("", try stringAt(strtab, 0));
+    try testing.expectError(ParseError.BadStringOffset, stringAt(strtab, 99));
+}
+
+test "parseSections: parses fixture and resolves names" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const fx = try buildFixtureObject(allocator);
+    defer allocator.free(fx.bytes);
+
+    const ehdr = try parseHeader(fx.bytes);
+    const sections = try parseSections(allocator, fx.bytes, ehdr);
+    defer allocator.free(sections);
+
+    try testing.expectEqual(@as(usize, 8), sections.len);
+    try testing.expectEqualStrings("", sections[0].name);
+    try testing.expectEqualStrings(".text", sections[fx.text_index].name);
+    try testing.expectEqualStrings(".data", sections[fx.data_index].name);
+    try testing.expectEqualStrings(".bss", sections[fx.bss_index].name);
+    try testing.expectEqualStrings(".symtab", sections[fx.symtab_index].name);
+    try testing.expectEqualStrings(".strtab", sections[fx.strtab_index].name);
+    try testing.expectEqualStrings(".rela.text", sections[fx.rela_text_index].name);
+    try testing.expectEqualStrings(".shstrtab", sections[fx.shstrtab_index].name);
+
+    // .text bytes view matches what we stuffed in.
+    try testing.expectEqualSlices(u8, &fixture_text, sections[fx.text_index].bytes);
+    // .bss is NOBITS -> empty slice but sh_size nonzero.
+    try testing.expectEqual(@as(usize, 0), sections[fx.bss_index].bytes.len);
+    try testing.expectEqual(@as(u64, 16), sections[fx.bss_index].sh_size);
+    // .rela.text is sh_link -> symtab, sh_info -> .text.
+    try testing.expectEqual(@as(u32, 4), sections[fx.rela_text_index].sh_link);
+    try testing.expectEqual(@as(u32, 1), sections[fx.rela_text_index].sh_info);
 }
