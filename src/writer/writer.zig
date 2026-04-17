@@ -179,6 +179,31 @@ pub fn writeEhdr(
     try out.writeAll(std.mem.asBytes(&ehdr));
 }
 
+/// Emit one `PT_LOAD` program header per `Segment` in `segments` to
+/// `out`. Each header carries the segment's `p_offset` (file_off),
+/// `p_vaddr` / `p_paddr` (both set to `vaddr`; static exec has no
+/// distinct physical-address concept), `p_filesz` (file_size),
+/// `p_memsz` (mem_size), `p_flags`, and `p_align = PAGE_SIZE`.
+///
+/// The caller is responsible for providing segments whose `file_off`
+/// and `vaddr` satisfy the kernel's `p_offset % p_align == p_vaddr %
+/// p_align` congruence.
+pub fn writePhdrs(out: anytype, segments: []const Segment) !void {
+    for (segments) |s| {
+        const ph = Phdr{
+            .p_type = PT_LOAD,
+            .p_flags = s.flags,
+            .p_offset = s.file_off,
+            .p_vaddr = s.vaddr,
+            .p_paddr = s.vaddr,
+            .p_filesz = s.file_size,
+            .p_memsz = s.mem_size,
+            .p_align = PAGE_SIZE,
+        };
+        try out.writeAll(std.mem.asBytes(&ph));
+    }
+}
+
 // -- Tests -----------------------------------------------------------------
 
 test "PT_* constants match ELF spec" {
@@ -262,6 +287,75 @@ test "writeEhdr output survives reader.parseHeader rejection for ET_EXEC" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeEhdr(fbs.writer(), 0, 0, 0);
     try testing.expectError(reader.ParseError.UnsupportedType, reader.parseHeader(&buf));
+}
+
+test "writePhdrs emits two PT_LOAD entries with expected byte pattern" {
+    const testing = std.testing;
+
+    const rx_bytes = [_]u8{ 0xC3, 0x00, 0x00, 0x00 };
+    const rw_bytes = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+    const segs = [_]Segment{
+        .{
+            .vaddr = 0x400000,
+            .file_off = 0x1000,
+            .file_size = rx_bytes.len,
+            .mem_size = rx_bytes.len,
+            .flags = PF_R | PF_X,
+            .bytes = &rx_bytes,
+        },
+        .{
+            .vaddr = 0x401000,
+            .file_off = 0x2000,
+            .file_size = rw_bytes.len,
+            .mem_size = 0x100,
+            .flags = PF_R | PF_W,
+            .bytes = &rw_bytes,
+        },
+    };
+
+    var buf: [2 * @sizeOf(Phdr)]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writePhdrs(fbs.writer(), &segs);
+    try testing.expectEqual(@as(usize, 2 * @sizeOf(Phdr)), fbs.pos);
+
+    // Hand-assemble the expected byte pattern field-by-field.
+    var expected: [2 * @sizeOf(Phdr)]u8 = undefined;
+    @memset(&expected, 0);
+    const writeU32 = std.mem.writeInt;
+    const writeU64 = std.mem.writeInt;
+
+    // Segment 0: PT_LOAD, R+X, offset 0x1000, vaddr/paddr 0x400000,
+    //            filesz/memsz = 4, align 0x1000.
+    writeU32(u32, expected[0..4], PT_LOAD, .little);
+    writeU32(u32, expected[4..8], PF_R | PF_X, .little);
+    writeU64(u64, expected[8..16], 0x1000, .little);
+    writeU64(u64, expected[16..24], 0x400000, .little);
+    writeU64(u64, expected[24..32], 0x400000, .little);
+    writeU64(u64, expected[32..40], rx_bytes.len, .little);
+    writeU64(u64, expected[40..48], rx_bytes.len, .little);
+    writeU64(u64, expected[48..56], PAGE_SIZE, .little);
+
+    // Segment 1: PT_LOAD, R+W, offset 0x2000, vaddr/paddr 0x401000,
+    //            filesz = 4, memsz = 0x100, align 0x1000.
+    const base = @sizeOf(Phdr);
+    writeU32(u32, expected[base + 0 .. base + 4], PT_LOAD, .little);
+    writeU32(u32, expected[base + 4 .. base + 8], PF_R | PF_W, .little);
+    writeU64(u64, expected[base + 8 .. base + 16], 0x2000, .little);
+    writeU64(u64, expected[base + 16 .. base + 24], 0x401000, .little);
+    writeU64(u64, expected[base + 24 .. base + 32], 0x401000, .little);
+    writeU64(u64, expected[base + 32 .. base + 40], rw_bytes.len, .little);
+    writeU64(u64, expected[base + 40 .. base + 48], 0x100, .little);
+    writeU64(u64, expected[base + 48 .. base + 56], PAGE_SIZE, .little);
+
+    try testing.expectEqualSlices(u8, &expected, &buf);
+}
+
+test "writePhdrs: zero segments writes no bytes" {
+    const testing = std.testing;
+    var buf: [1]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writePhdrs(fbs.writer(), &.{});
+    try testing.expectEqual(@as(usize, 0), fbs.pos);
 }
 
 test "Layout.init wires fields" {
