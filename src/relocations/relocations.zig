@@ -59,6 +59,29 @@ pub const RelocationError = error{
     Overflow,
 };
 
+// -- Individual relocation appliers ----------------------------------------
+
+/// Apply an `R_X86_64_64` relocation: write `symbol_value + addend`
+/// as a little-endian 64-bit word at `offset` inside `bytes`.
+///
+/// Wraparound in `S + A` is silently ignored — the psABI defines it as
+/// a modular 64-bit add. The only failure mode is a write range that
+/// extends past `bytes`.
+pub fn applyAbs64(
+    bytes: []u8,
+    offset: u64,
+    symbol_value: u64,
+    addend: i64,
+) RelocationError!void {
+    const off = std.math.cast(usize, offset) orelse return RelocationError.OutOfBounds;
+    if (off > bytes.len or bytes.len - off < 8) return RelocationError.OutOfBounds;
+
+    // S + A, modular 64-bit. Interpret the addend as an unsigned value
+    // and use wrapping addition; bitcast the negative case.
+    const value: u64 = symbol_value +% @as(u64, @bitCast(addend));
+    std.mem.writeInt(u64, bytes[off..][0..8], value, .little);
+}
+
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
@@ -106,4 +129,94 @@ test "RelocationType.fromRaw: unsupported codes return UnsupportedRelocation" {
         RelocationError.UnsupportedRelocation,
         RelocationType.fromRaw(0xdead_beef),
     );
+}
+
+test "applyAbs64: writes S+A at offset (table-driven)" {
+    const testing = std.testing;
+
+    const Case = struct {
+        offset: u64,
+        symbol_value: u64,
+        addend: i64,
+        expected: u64,
+    };
+    const cases = [_]Case{
+        .{ .offset = 0, .symbol_value = 0, .addend = 0, .expected = 0 },
+        .{ .offset = 0, .symbol_value = 0x1000, .addend = 0, .expected = 0x1000 },
+        .{ .offset = 8, .symbol_value = 0x4000_0000, .addend = 0x24, .expected = 0x4000_0024 },
+        .{ .offset = 16, .symbol_value = 0xdead_beef_cafe_babe, .addend = 0, .expected = 0xdead_beef_cafe_babe },
+        .{ .offset = 0, .symbol_value = 0x1000, .addend = -8, .expected = 0x0ff8 },
+        // Negative addend larger than the symbol: S+A wraps around
+        // modularly, which is what the psABI specifies.
+        .{ .offset = 0, .symbol_value = 0, .addend = -1, .expected = 0xffff_ffff_ffff_ffff },
+    };
+
+    for (cases) |c| {
+        var buf = [_]u8{0xAA} ** 32;
+        try applyAbs64(&buf, c.offset, c.symbol_value, c.addend);
+        const got = std.mem.readInt(
+            u64,
+            buf[@intCast(c.offset)..][0..8],
+            .little,
+        );
+        try testing.expectEqual(c.expected, got);
+
+        // Bytes outside the write window are untouched.
+        for (buf, 0..) |b, i| {
+            const in_window = i >= c.offset and i < c.offset + 8;
+            if (!in_window) try testing.expectEqual(@as(u8, 0xAA), b);
+        }
+    }
+}
+
+test "applyAbs64: OutOfBounds on short section or bad offset" {
+    const testing = std.testing;
+
+    var small = [_]u8{0} ** 7;
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyAbs64(&small, 0, 0x1000, 0),
+    );
+
+    var exact = [_]u8{0} ** 8;
+    // offset 1 leaves only 7 bytes of room: too few for a u64.
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyAbs64(&exact, 1, 0, 0),
+    );
+
+    // offset past end-of-buffer.
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyAbs64(&exact, 9, 0, 0),
+    );
+
+    // offset = buf.len (exactly at end) also fails.
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyAbs64(&exact, 8, 0, 0),
+    );
+
+    // Offset that overflows usize (platform-dependent but always too big
+    // for any reasonable section).
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyAbs64(&exact, std.math.maxInt(u64), 0, 0),
+    );
+}
+
+test "applyAbs64: writes at the very end of the section" {
+    const testing = std.testing;
+    var buf = [_]u8{0} ** 8;
+    try applyAbs64(&buf, 0, 0x1122_3344_5566_7788, 0);
+    const got = std.mem.readInt(u64, buf[0..8], .little);
+    try testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), got);
+
+    // 16-byte section, write at offset 8 (last u64 slot).
+    var buf2 = [_]u8{0} ** 16;
+    try applyAbs64(&buf2, 8, 0xAABB_CCDD_EEFF_0011, 0);
+    const got2 = std.mem.readInt(u64, buf2[8..16], .little);
+    try testing.expectEqual(@as(u64, 0xAABB_CCDD_EEFF_0011), got2);
+    // Prefix left untouched.
+    for (buf2[0..8]) |b| try testing.expectEqual(@as(u8, 0), b);
 }
