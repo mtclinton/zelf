@@ -484,6 +484,66 @@ fn sectionViewFromShdr(bytes: []const u8, sh: Shdr) ParseError![]const u8 {
     return bytes[@intCast(start)..@intCast(end_u64)];
 }
 
+// -- ObjectFile ------------------------------------------------------------
+
+/// The parsed view of a single ELF64 relocatable object.
+///
+/// Section `bytes` slices and all `name` strings alias the original input
+/// buffer passed to `parseObject`; that buffer must outlive the ObjectFile.
+/// The three slices themselves (`sections`, `symbols`, `relocations`) are
+/// heap-allocated and are freed by `deinit`.
+pub const ObjectFile = struct {
+    header: Ehdr,
+    sections: []Section,
+    symbols: []Symbol,
+    relocations: []Relocation,
+
+    pub fn deinit(self: *ObjectFile, allocator: Allocator) void {
+        allocator.free(self.sections);
+        allocator.free(self.symbols);
+        allocator.free(self.relocations);
+        self.sections = &.{};
+        self.symbols = &.{};
+        self.relocations = &.{};
+    }
+
+    /// Look up a section by name. Returns null if not found.
+    pub fn findSection(self: ObjectFile, name: []const u8) ?*const Section {
+        for (self.sections) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s;
+        }
+        return null;
+    }
+};
+
+/// Parse a relocatable ELF64/x86-64 object file into an `ObjectFile`.
+/// The returned value owns heap-allocated section/symbol/relocation
+/// slices; call `deinit` to release them. All byte-slice views inside
+/// reference the input `bytes` and remain valid only as long as `bytes`
+/// is live.
+pub fn parseObject(
+    allocator: Allocator,
+    bytes: []const u8,
+) (ParseError || Allocator.Error)!ObjectFile {
+    const ehdr = try parseHeader(bytes);
+
+    const sections = try parseSections(allocator, bytes, ehdr);
+    errdefer allocator.free(sections);
+
+    const symbols = try parseSymbols(allocator, bytes, sections);
+    errdefer allocator.free(symbols);
+
+    const relocations = try parseRelocations(allocator, bytes, sections);
+    errdefer allocator.free(relocations);
+
+    return .{
+        .header = ehdr,
+        .sections = sections,
+        .symbols = symbols,
+        .relocations = relocations,
+    };
+}
+
 // -- Test helpers ----------------------------------------------------------
 
 /// Build a minimal valid Ehdr byte slice suitable for parseHeader tests.
@@ -1089,6 +1149,69 @@ test "parseRelocations: table-driven over R_X86_64_{64,PC32,PLT32}" {
         try testing.expectEqual(c.addend, relocs[i].addend);
         try testing.expectEqual(@as(u32, 42), relocs[i].target_section);
     }
+}
+
+test "parseObject: integration over the fixture object" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const fx = try buildFixtureObject(allocator);
+    defer allocator.free(fx.bytes);
+
+    var obj = try parseObject(allocator, fx.bytes);
+    defer obj.deinit(allocator);
+
+    // Header basics.
+    try testing.expectEqual(@as(u16, ET_REL), obj.header.e_type);
+    try testing.expectEqual(@as(u16, EM_X86_64), obj.header.e_machine);
+
+    // Sections.
+    try testing.expectEqual(@as(usize, 8), obj.sections.len);
+    const text = obj.findSection(".text") orelse return error.TestExpectedSection;
+    const data = obj.findSection(".data") orelse return error.TestExpectedSection;
+    const bss = obj.findSection(".bss") orelse return error.TestExpectedSection;
+    try testing.expectEqual(@as(u64, SHF_ALLOC | SHF_EXECINSTR), text.sh_flags);
+    try testing.expectEqualSlices(u8, &fixture_text, text.bytes);
+    try testing.expectEqualSlices(u8, &fixture_data, data.bytes);
+    try testing.expectEqual(@as(u32, SHT_NOBITS), bss.sh_type);
+
+    // Symbols: null, SECTION, _start, glob, undef.
+    try testing.expectEqual(@as(usize, 5), obj.symbols.len);
+    const start_sym = blk: {
+        for (obj.symbols) |s| if (std.mem.eql(u8, s.name, "_start")) break :blk s;
+        return error.TestMissingStartSym;
+    };
+    try testing.expectEqual(STB_GLOBAL, start_sym.bind);
+    try testing.expectEqual(STT_FUNC, start_sym.type);
+    try testing.expect(start_sym.isDefined());
+
+    const undef_sym = blk: {
+        for (obj.symbols) |s| if (std.mem.eql(u8, s.name, "undef")) break :blk s;
+        return error.TestMissingUndefSym;
+    };
+    try testing.expect(!undef_sym.isDefined());
+
+    // Relocations: one PC32 entry against symbol index 4 (undef), target .text.
+    try testing.expectEqual(@as(usize, 1), obj.relocations.len);
+    try testing.expectEqual(R_X86_64_PC32, obj.relocations[0].type);
+    try testing.expectEqual(@as(u32, 4), obj.relocations[0].symbol_index);
+    try testing.expectEqual(@as(u32, 1), obj.relocations[0].target_section);
+}
+
+test "ObjectFile.deinit is idempotent-ish (safe to call once)" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const fx = try buildFixtureObject(allocator);
+    defer allocator.free(fx.bytes);
+
+    var obj = try parseObject(allocator, fx.bytes);
+    obj.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), obj.sections.len);
+    try testing.expectEqual(@as(usize, 0), obj.symbols.len);
+    try testing.expectEqual(@as(usize, 0), obj.relocations.len);
+    // A second call must be a no-op; it frees the empty sentinel slices.
+    obj.deinit(allocator);
 }
 
 test "parseSymbols: returns empty slice when no SHT_SYMTAB" {
