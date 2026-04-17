@@ -1109,6 +1109,76 @@ test "run: -h short form also returns 0" {
     try testing.expectEqual(@as(u8, 0), rc);
 }
 
+test "link: end-to-end fixture with a PC32 relocation applied in place" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    // .text = `call _start ; <exit0 stub>`. The CALL's 4-byte
+    // displacement field starts at offset 1 and is the target of a
+    // self-referential PC32 reloc (symbol _start at .text+0, addend
+    // -4). After fixup it should read as i32 -5 (= 0xfffffffb LE).
+    const text = [_]u8{
+        0xE8, 0x00, 0x00, 0x00, 0x00, // call rel32 (placeholder)
+        0x48, 0x31, 0xff, // xor rdi, rdi
+        0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, // mov rax, 60
+        0x0f, 0x05, // syscall
+    };
+
+    const obj_bytes = try buildMinimalObject(allocator, .{
+        .text = &text,
+        .sym_name = "_start",
+        .pc32_at = 1,
+    });
+    defer allocator.free(obj_bytes);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = obj_bytes });
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const obj_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
+    defer allocator.free(obj_path);
+    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "out.elf" });
+    defer allocator.free(out_path);
+
+    var inputs = [_][]const u8{obj_path};
+    const args = Args{
+        .inputs = &inputs,
+        .output = out_path,
+        .entry = "_start",
+    };
+
+    const rc = try link(allocator, args);
+    try testing.expectEqual(@as(u8, 0), rc);
+
+    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    defer allocator.free(bytes);
+
+    // ELF magic.
+    try testing.expectEqual(@as(u8, 0x7f), bytes[0]);
+    try testing.expectEqual(@as(u8, 'E'), bytes[1]);
+    try testing.expectEqual(@as(u8, 'L'), bytes[2]);
+    try testing.expectEqual(@as(u8, 'F'), bytes[3]);
+
+    // With a single R+X segment and `_start` at .text+0, the entry
+    // point is exactly the segment's vaddr, which writer lays out at
+    // DEFAULT_BASE_VADDR + PAGE_SIZE.
+    var ehdr: reader.Ehdr = undefined;
+    @memcpy(std.mem.asBytes(&ehdr), bytes[0..@sizeOf(reader.Ehdr)]);
+    try testing.expectEqual(writer.ET_EXEC, ehdr.e_type);
+    const expected_entry: u64 = writer.DEFAULT_BASE_VADDR + writer.PAGE_SIZE;
+    try testing.expectEqual(expected_entry, ehdr.e_entry);
+
+    // The relocated CALL displacement must be -5 (i32 LE):
+    //   disp = S + A - P = 0 + (-4) - 1 = -5  (relative to .text base)
+    // In the file, .text starts at file_off = PAGE_SIZE, so the
+    // displacement slot begins at PAGE_SIZE + 1.
+    const disp_off: usize = @intCast(writer.PAGE_SIZE + 1);
+    const disp = std.mem.readInt(i32, bytes[disp_off..][0..4], .little);
+    try testing.expectEqual(@as(i32, -5), disp);
+}
+
 test "link: DuplicateSymbol when two objects define a strong _start" {
     const testing = std.testing;
     const allocator = testing.allocator;
