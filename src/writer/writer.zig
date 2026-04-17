@@ -864,6 +864,106 @@ test "writeExecutable: InvalidLayout when segment overlaps headers" {
     try testing.expectError(WriterError.InvalidLayout, writeExecutable(allocator, out_path, layout));
 }
 
+// Minimal x86-64 Linux `_start` that exits cleanly with status 0:
+//
+//     48 31 ff          xor rdi, rdi          ; exit code 0
+//     48 c7 c0 3c 00 00 00  mov rax, 60       ; __NR_exit
+//     0f 05             syscall
+//     c3                ret                   ; unreachable
+//
+// The trailing 0xC3 is the "ret" the task description asked for; the
+// preamble is needed because Linux hands `_start` the raw kernel stack
+// (argc on top), so `ret` alone would jump to argc and segfault.
+const smoke_text = [_]u8{
+    0x48, 0x31, 0xff, // xor rdi, rdi
+    0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, // mov rax, 60
+    0x0f, 0x05, // syscall
+    0xc3, // ret (unreachable)
+};
+
+test "writeExecutable smoke: linkable layout with ret byte round-trips" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const segs = [_]Segment{
+        .{
+            .vaddr = DEFAULT_BASE_VADDR + PAGE_SIZE,
+            .file_off = PAGE_SIZE,
+            .file_size = smoke_text.len,
+            .mem_size = smoke_text.len,
+            .flags = PF_R | PF_X,
+            .bytes = &smoke_text,
+        },
+    };
+    const layout = Layout{
+        .entry = DEFAULT_BASE_VADDR + PAGE_SIZE,
+        .base_vaddr = DEFAULT_BASE_VADDR,
+        .segments = &segs,
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "smoke.elf" });
+    defer allocator.free(out_path);
+
+    try writeExecutable(allocator, out_path, layout);
+
+    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    defer allocator.free(bytes);
+
+    // The last byte of the written text must be our `ret` (0xC3).
+    try testing.expectEqual(@as(u8, 0xC3), bytes[PAGE_SIZE + smoke_text.len - 1]);
+    // And the entry byte is our `xor rdi, rdi` REX prefix.
+    try testing.expectEqual(@as(u8, 0x48), bytes[PAGE_SIZE]);
+}
+
+test "writeExecutable smoke: spawned static ELF exits 0 (linux x86-64 only)" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const segs = [_]Segment{
+        .{
+            .vaddr = DEFAULT_BASE_VADDR + PAGE_SIZE,
+            .file_off = PAGE_SIZE,
+            .file_size = smoke_text.len,
+            .mem_size = smoke_text.len,
+            .flags = PF_R | PF_X,
+            .bytes = &smoke_text,
+        },
+    };
+    const layout = Layout{
+        .entry = DEFAULT_BASE_VADDR + PAGE_SIZE,
+        .base_vaddr = DEFAULT_BASE_VADDR,
+        .segments = &segs,
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "smoke_exe" });
+    defer allocator.free(out_path);
+
+    try writeExecutable(allocator, out_path, layout);
+
+    var child = std.process.Child.init(&.{out_path}, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+
+    const term = try child.spawnAndWait();
+    switch (term) {
+        .Exited => |code| try testing.expectEqual(@as(u8, 0), code),
+        else => return error.TestUnexpectedTermination,
+    }
+}
+
 test "Layout.init wires fields" {
     const testing = std.testing;
     const text: [3]u8 = .{ 0xC3, 0x00, 0x00 };
