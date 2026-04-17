@@ -133,6 +133,47 @@ pub fn applyPlt32(
     return applyPc32(bytes, offset, symbol_value, addend, section_addr);
 }
 
+/// Apply an `R_X86_64_32` relocation: write `S + A` as a 32-bit
+/// unsigned little-endian value. Errors with `Overflow` if the result
+/// does not fit in a u32 (i.e. the high 32 bits are nonzero).
+pub fn applyAbs32(
+    bytes: []u8,
+    offset: u64,
+    symbol_value: u64,
+    addend: i64,
+) RelocationError!void {
+    const off = std.math.cast(usize, offset) orelse return RelocationError.OutOfBounds;
+    if (off > bytes.len or bytes.len - off < 4) return RelocationError.OutOfBounds;
+
+    // S + A modular u64, then require the top 32 bits to be zero.
+    const value: u64 = symbol_value +% @as(u64, @bitCast(addend));
+    if (value > std.math.maxInt(u32)) return RelocationError.Overflow;
+    std.mem.writeInt(u32, bytes[off..][0..4], @intCast(value), .little);
+}
+
+/// Apply an `R_X86_64_32S` relocation: write `S + A` as a 32-bit
+/// signed little-endian value. Errors with `Overflow` if the signed
+/// result does not fit in an i32.
+pub fn applyAbs32S(
+    bytes: []u8,
+    offset: u64,
+    symbol_value: u64,
+    addend: i64,
+) RelocationError!void {
+    const off = std.math.cast(usize, offset) orelse return RelocationError.OutOfBounds;
+    if (off > bytes.len or bytes.len - off < 4) return RelocationError.OutOfBounds;
+
+    // Treat S as signed (so addresses above 2^63 look negative, which
+    // matches what a tiny static image near 0x400000 produces when
+    // combined with a moderate addend) and range-check i32.
+    const s_signed: i64 = @bitCast(symbol_value);
+    const sum_i128: i128 = @as(i128, s_signed) + @as(i128, addend);
+    if (sum_i128 < std.math.minInt(i32) or sum_i128 > std.math.maxInt(i32)) {
+        return RelocationError.Overflow;
+    }
+    std.mem.writeInt(i32, bytes[off..][0..4], @intCast(sum_i128), .little);
+}
+
 /// Apply an `R_X86_64_GOTPCREL` relocation.
 ///
 /// The psABI defines this as `G + GOT + A - P` where `G + GOT` is the
@@ -156,6 +197,73 @@ pub fn applyGotpcrel32(
     section_addr: u64,
 ) RelocationError!void {
     return applyPc32(bytes, offset, symbol_value, addend, section_addr);
+}
+
+// -- Dispatcher -----------------------------------------------------------
+
+/// Everything the dispatcher needs to apply a single relocation. The
+/// `section_bytes` buffer is the target section's decoded bytes
+/// (mutable — fixups write into it), `section_addr` is its virtual
+/// address after layout, and `symbol_value` is the already-resolved
+/// runtime address of the relocation's symbol.
+pub const RelocContext = struct {
+    /// Mutable bytes of the section the fixup lives in.
+    section_bytes: []u8,
+    /// Virtual address this section will load at.
+    section_addr: u64,
+    /// Resolved runtime address of the reloc's symbol.
+    symbol_value: u64,
+};
+
+/// Apply a single relocation, routing on its type.
+///
+/// `reloc` is the reader's `Relocation` struct — we don't redeclare the
+/// shape here. Unknown or unsupported relocation types return
+/// `UnsupportedRelocation`.
+pub fn apply(ctx: RelocContext, reloc: reader.Relocation) RelocationError!void {
+    const t = try RelocationType.fromRaw(reloc.type);
+    switch (t) {
+        .none => return,
+        .abs64 => return applyAbs64(
+            ctx.section_bytes,
+            reloc.offset,
+            ctx.symbol_value,
+            reloc.addend,
+        ),
+        .pc32 => return applyPc32(
+            ctx.section_bytes,
+            reloc.offset,
+            ctx.symbol_value,
+            reloc.addend,
+            ctx.section_addr,
+        ),
+        .plt32 => return applyPlt32(
+            ctx.section_bytes,
+            reloc.offset,
+            ctx.symbol_value,
+            reloc.addend,
+            ctx.section_addr,
+        ),
+        .gotpcrel => return applyGotpcrel32(
+            ctx.section_bytes,
+            reloc.offset,
+            ctx.symbol_value,
+            reloc.addend,
+            ctx.section_addr,
+        ),
+        .abs32 => return applyAbs32(
+            ctx.section_bytes,
+            reloc.offset,
+            ctx.symbol_value,
+            reloc.addend,
+        ),
+        .abs32s => return applyAbs32S(
+            ctx.section_bytes,
+            reloc.offset,
+            ctx.symbol_value,
+            reloc.addend,
+        ),
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -489,4 +597,203 @@ test "applyGotpcrel32: Overflow and OutOfBounds" {
         RelocationError.OutOfBounds,
         applyGotpcrel32(&short, 0, 0, 0, 0),
     );
+}
+
+test "applyAbs32: writes S+A as u32, errors on high bits set" {
+    const testing = std.testing;
+    var buf = [_]u8{0xAA} ** 8;
+    try applyAbs32(&buf, 0, 0x400020, 4);
+    const got = std.mem.readInt(u32, buf[0..4], .little);
+    try testing.expectEqual(@as(u32, 0x400024), got);
+
+    // S+A exactly at u32 max is fine.
+    try applyAbs32(&buf, 4, std.math.maxInt(u32), 0);
+    const got_max = std.mem.readInt(u32, buf[4..8], .little);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), got_max);
+
+    // One past u32 max overflows.
+    var buf2 = [_]u8{0} ** 4;
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyAbs32(&buf2, 0, @as(u64, std.math.maxInt(u32)) + 1, 0),
+    );
+
+    // OutOfBounds.
+    var tiny = [_]u8{0} ** 3;
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyAbs32(&tiny, 0, 0, 0),
+    );
+}
+
+test "applyAbs32S: writes S+A as i32, respects signed range" {
+    const testing = std.testing;
+    var buf = [_]u8{0xAA} ** 8;
+
+    // Small positive image address fits as i32.
+    try applyAbs32S(&buf, 0, 0x400020, -4);
+    const got = std.mem.readInt(i32, buf[0..4], .little);
+    try testing.expectEqual(@as(i32, 0x40001c), got);
+
+    // Exact i32 max.
+    try applyAbs32S(&buf, 4, std.math.maxInt(i32), 0);
+    const got_max = std.mem.readInt(i32, buf[4..8], .little);
+    try testing.expectEqual(std.math.maxInt(i32), got_max);
+
+    // One past i32 max: Overflow.
+    var buf2 = [_]u8{0} ** 4;
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyAbs32S(&buf2, 0, @as(u64, std.math.maxInt(i32)) + 1, 0),
+    );
+
+    // One below i32 min (via negative addend against small symbol).
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyAbs32S(&buf2, 0, 0, @as(i64, std.math.minInt(i32)) - 1),
+    );
+}
+
+test "apply: dispatches every supported type (table-driven)" {
+    const testing = std.testing;
+
+    const Case = struct {
+        raw_type: u32,
+        // Inputs
+        section_addr: u64,
+        offset: u64,
+        symbol_value: u64,
+        addend: i64,
+        // Expected bytes written starting at offset (variable width).
+        expected: []const u8,
+    };
+
+    const cases = [_]Case{
+        // R_X86_64_NONE: no write, bytes stay 0xAA.
+        .{
+            .raw_type = reader.R_X86_64_NONE,
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = 0x1234,
+            .addend = 0,
+            .expected = &[_]u8{ 0xAA, 0xAA, 0xAA, 0xAA },
+        },
+        // R_X86_64_64: S+A as u64 LE.
+        .{
+            .raw_type = reader.R_X86_64_64,
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = 0x1122_3344_5566_7788,
+            .addend = 0,
+            .expected = &[_]u8{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 },
+        },
+        // R_X86_64_PC32: S+A-P as i32 LE.
+        // disp = 0x401000 - 4 - (0x400000 + 1) = 0xffb -> 0xfb 0x0f 0x00 0x00
+        .{
+            .raw_type = reader.R_X86_64_PC32,
+            .section_addr = 0x400000,
+            .offset = 1,
+            .symbol_value = 0x401000,
+            .addend = -4,
+            .expected = &[_]u8{ 0xfb, 0x0f, 0x00, 0x00 },
+        },
+        // R_X86_64_PLT32: same as PC32.
+        .{
+            .raw_type = reader.R_X86_64_PLT32,
+            .section_addr = 0x400000,
+            .offset = 1,
+            .symbol_value = 0x401000,
+            .addend = -4,
+            .expected = &[_]u8{ 0xfb, 0x0f, 0x00, 0x00 },
+        },
+        // R_X86_64_GOTPCREL: same as PC32 in our shortcut.
+        .{
+            .raw_type = reader.R_X86_64_GOTPCREL,
+            .section_addr = 0x401000,
+            .offset = 3,
+            .symbol_value = 0x402020,
+            .addend = -4,
+            // disp = 0x402020 - 4 - (0x401000 + 3) = 0x1019
+            .expected = &[_]u8{ 0x19, 0x10, 0x00, 0x00 },
+        },
+        // R_X86_64_32: S+A as u32 LE.
+        .{
+            .raw_type = reader.R_X86_64_32,
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = 0x400020,
+            .addend = 4,
+            .expected = &[_]u8{ 0x24, 0x00, 0x40, 0x00 },
+        },
+        // R_X86_64_32S: S+A as i32 LE (same bytes, different validation).
+        .{
+            .raw_type = reader.R_X86_64_32S,
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = 0x400020,
+            .addend = -4,
+            .expected = &[_]u8{ 0x1c, 0x00, 0x40, 0x00 },
+        },
+    };
+
+    for (cases, 0..) |c, i| {
+        var buf = [_]u8{0xAA} ** 16;
+        const reloc = reader.Relocation{
+            .offset = c.offset,
+            .symbol_index = 0,
+            .type = c.raw_type,
+            .addend = c.addend,
+            .target_section = 0,
+        };
+        const ctx = RelocContext{
+            .section_bytes = &buf,
+            .section_addr = c.section_addr,
+            .symbol_value = c.symbol_value,
+        };
+        try apply(ctx, reloc);
+
+        const start: usize = @intCast(c.offset);
+        const end: usize = start + c.expected.len;
+        testing.expectEqualSlices(u8, c.expected, buf[start..end]) catch |err| {
+            std.debug.print("case {} (type={}): bytes={any}\n", .{ i, c.raw_type, buf[start..end] });
+            return err;
+        };
+    }
+}
+
+test "apply: UnsupportedRelocation on unknown type code" {
+    const testing = std.testing;
+    var buf = [_]u8{0} ** 8;
+    const reloc = reader.Relocation{
+        .offset = 0,
+        .symbol_index = 0,
+        .type = reader.R_X86_64_GOT32, // not in our supported set
+        .addend = 0,
+        .target_section = 0,
+    };
+    const ctx = RelocContext{
+        .section_bytes = &buf,
+        .section_addr = 0,
+        .symbol_value = 0,
+    };
+    try testing.expectError(RelocationError.UnsupportedRelocation, apply(ctx, reloc));
+}
+
+test "apply: R_X86_64_NONE is a no-op" {
+    const testing = std.testing;
+    var buf = [_]u8{0xCC} ** 8;
+    const reloc = reader.Relocation{
+        .offset = 0,
+        .symbol_index = 0,
+        .type = reader.R_X86_64_NONE,
+        .addend = 0,
+        .target_section = 0,
+    };
+    const ctx = RelocContext{
+        .section_bytes = &buf,
+        .section_addr = 0,
+        .symbol_value = 0xdeadbeef,
+    };
+    try apply(ctx, reloc);
+    for (buf) |b| try testing.expectEqual(@as(u8, 0xCC), b);
 }
