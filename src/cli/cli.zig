@@ -123,6 +123,26 @@ pub fn parse(allocator: Allocator, argv: []const []const u8) ArgsError!Args {
     };
 }
 
+// -- Help text --------------------------------------------------------------
+
+/// Help text printed for `--help` / `-h`. Written verbatim to stderr
+/// so stdout remains reserved for a future "--print-map" / linker
+/// script mode.
+pub const HELP_TEXT =
+    \\zig-elf-linker - minimal static ELF linker for Linux x86-64
+    \\
+    \\USAGE:
+    \\  zig-elf-linker [options] INPUT...
+    \\
+    \\OPTIONS:
+    \\  -o, --output PATH    output executable path (default: a.out)
+    \\      --entry SYM      entry symbol (default: _start)
+    \\  -v, --verbose        log discovered inputs, symbol/reloc counts,
+    \\                       and final entry vaddr to stderr
+    \\  -h, --help           show this help and exit
+    \\
+;
+
 // -- Input discovery --------------------------------------------------------
 
 /// A loaded input object file. `path` aliases the caller's `Args.inputs`
@@ -443,6 +463,28 @@ pub fn link(allocator: Allocator, args: Args) LinkPipelineError!u8 {
     try writer.writeExecutable(allocator, args.output, layout);
 
     return 0;
+}
+
+// -- Top-level entry point --------------------------------------------------
+
+/// Errors returned by `run`. Combines argument-parsing errors with the
+/// full link pipeline's error set.
+pub const RunError = ArgsError || LinkPipelineError;
+
+/// Top-level CLI entry point invoked from `main.zig`.
+///
+/// Parses `argv`, handles `--help`, and hands off to `link`. Returns
+/// the exit code the process should use.
+pub fn run(allocator: Allocator, argv: []const []const u8) RunError!u8 {
+    var args = try parse(allocator, argv);
+    defer args.deinit(allocator);
+
+    if (args.help) {
+        std.debug.print("{s}", .{HELP_TEXT});
+        return 0;
+    }
+
+    return link(allocator, args);
 }
 
 // -------------------------------------------------------------------------
@@ -985,6 +1027,22 @@ test "link: EntryNotFound when the entry symbol is absent" {
     };
 
     try testing.expectError(LinkError.EntryNotFound, link(allocator, args));
+}
+
+test "run: --help returns 0 without touching the link pipeline" {
+    const testing = std.testing;
+    // Intentionally no positional inputs: run must short-circuit on
+    // --help before calling link (which would fail on NoInputs).
+    const argv = [_][]const u8{ "zig-elf-linker", "--help" };
+    const rc = try run(testing.allocator, &argv);
+    try testing.expectEqual(@as(u8, 0), rc);
+}
+
+test "run: -h short form also returns 0" {
+    const testing = std.testing;
+    const argv = [_][]const u8{ "zig-elf-linker", "-h" };
+    const rc = try run(testing.allocator, &argv);
+    try testing.expectEqual(@as(u8, 0), rc);
 }
 
 test "link: DuplicateSymbol when two objects define a strong _start" {
