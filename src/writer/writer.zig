@@ -86,6 +86,12 @@ pub const WriterError = error{
 /// file at `file_off`. `mem_size` may exceed `bytes.len` to allocate
 /// `.bss`-style zero-initialised tail bytes (the extra bytes are not
 /// written to the file; the kernel zeroes them on load).
+///
+/// `bytes` is mutable so a driver can patch relocations in place before
+/// calling `writeExecutable`. When a `Layout` is produced by
+/// `computeLayout` the buffer is freshly allocated and owned by the
+/// Layout; `SectionPlacement` entries point into subranges of this
+/// buffer.
 pub const Segment = struct {
     /// Virtual address the segment is loaded at.
     vaddr: u64,
@@ -100,30 +106,97 @@ pub const Segment = struct {
     mem_size: u64,
     /// `PF_*` flag bitmask.
     flags: u32,
-    /// Section bytes to copy into the file. Lifetime must outlast
-    /// the `writeExecutable` call.
-    bytes: []const u8,
+    /// Section bytes to copy into the file. Mutable so callers can
+    /// apply relocations in place; lifetime must outlast the
+    /// `writeExecutable` call.
+    bytes: []u8,
 };
 
-/// Layout plan handed to `writeExecutable`. Owns no memory; the
-/// `segments` slice is caller-owned and the `bytes` slices inside each
-/// `Segment` alias caller-owned memory.
+/// Where an input section ended up in the output layout.
+///
+/// One entry per section passed to `computeLayout`, in the same order,
+/// so the caller can index by the section's index in its input slice.
+/// Non-allocatable sections (e.g. `.symtab`, `.strtab`) get a placement
+/// with `present = false` so the caller can still index by section
+/// number without special-casing.
+///
+/// For allocatable sections:
+///   - `vaddr` is the runtime virtual address the section's first byte
+///     maps to; symbol values within the section should be added to
+///     this to obtain resolved vaddrs.
+///   - `segment_index` selects a `Segment` in `Layout.segments`.
+///   - `segment_offset` is the byte offset within that segment's
+///     `bytes` buffer where the section's bytes live. For NOBITS
+///     sections `segment_offset` is still defined (it locates the
+///     zero-filled region in memory), but the segment's `bytes`
+///     slice may not reach that offset when the NOBITS region is
+///     past `file_size`.
+///   - `is_nobits` marks `SHT_NOBITS` sections whose contents are
+///     not file-backed (no writable buffer to patch — typically a
+///     relocation target bug if a driver tries to).
+pub const SectionPlacement = struct {
+    present: bool = false,
+    is_nobits: bool = false,
+    segment_index: u32 = 0,
+    segment_offset: u64 = 0,
+    vaddr: u64 = 0,
+    size: u64 = 0,
+};
+
+/// Layout plan handed to `writeExecutable`.
+///
+/// When produced by `computeLayout` the Layout owns the `segments`
+/// slice, each segment's `bytes` buffer, and the `placements` slice.
+/// Release everything together with `freeLayout`.
+///
+/// Hand-built `Layout` values (e.g. tests that construct a single
+/// segment from static bytes) may leave `placements` empty; only
+/// `writeExecutable` is required to accept them.
 pub const Layout = struct {
     /// Entry-point virtual address. Typically the value of `_start`.
     entry: u64,
     /// Image base virtual address (usually `DEFAULT_BASE_VADDR`).
     base_vaddr: u64,
     /// Loadable segments in file-offset order.
-    segments: []const Segment,
+    segments: []Segment,
+    /// One entry per input section, in input order. Empty when the
+    /// Layout was built by hand rather than by `computeLayout`.
+    placements: []SectionPlacement = &.{},
 
     /// Construct a `Layout` from its components. Kept explicit so tests
     /// can build one without relying on field-ordering changes.
-    pub fn init(entry: u64, base_vaddr: u64, segments: []const Segment) Layout {
+    pub fn init(entry: u64, base_vaddr: u64, segments: []Segment) Layout {
         return .{
             .entry = entry,
             .base_vaddr = base_vaddr,
             .segments = segments,
+            .placements = &.{},
         };
+    }
+
+    /// Return a mutable slice over the section's bytes inside its
+    /// segment, suitable for passing as `relocations.SectionTarget.bytes`.
+    /// Returns `null` for non-present (non-allocatable) sections and
+    /// for NOBITS sections (no file-backed bytes to patch).
+    pub fn sectionBytes(self: Layout, section_index: usize) ?[]u8 {
+        if (section_index >= self.placements.len) return null;
+        const p = self.placements[section_index];
+        if (!p.present) return null;
+        if (p.is_nobits) return null;
+        const seg = self.segments[p.segment_index];
+        const start: usize = @intCast(p.segment_offset);
+        const end: usize = @intCast(p.segment_offset + p.size);
+        if (end > seg.bytes.len) return null;
+        return seg.bytes[start..end];
+    }
+
+    /// Return the runtime virtual address of the section's first byte,
+    /// or `null` if the section was not placed in the output.
+    pub fn sectionVaddr(self: Layout, section_index: usize) ?u64 {
+        if (section_index >= self.placements.len) return null;
+        const p = self.placements[section_index];
+        if (!p.present) return null;
+        return p.vaddr;
     }
 };
 
@@ -208,13 +281,15 @@ pub fn writePhdrs(out: anytype, segments: []const Segment) !void {
 // -- Layout computation ----------------------------------------------------
 
 /// Group the input `sections` into at most two `PT_LOAD` segments and
-/// return the resulting `Layout` with freshly-allocated segment buffers.
+/// return the resulting `Layout` with freshly-allocated segment buffers
+/// and a per-input-section `placements` side-table.
 ///
 /// Grouping rules:
-///   * `SHF_ALLOC`-less sections are ignored.
+///   * `SHF_ALLOC`-less sections are ignored (their placement is
+///     `present = false`).
 ///   * `SHF_ALLOC | SHF_WRITE` sections go into the R+W segment
-///     (`.data`, `.bss`, …).
-///   * Every other allocatable section (`.text`, `.rodata`, …) goes into
+///     (`.data`, `.bss`, ...).
+///   * Every other allocatable section (`.text`, `.rodata`, ...) goes into
 ///     the R+X segment.
 ///   * Within a segment, sections are laid out in the order given. Each
 ///     section is placed at the next offset that satisfies its
@@ -228,8 +303,9 @@ pub fn writePhdrs(out: anytype, segments: []const Segment) !void {
 /// `PAGE_SIZE`; ELF header + program headers live in the unmapped file
 /// prefix.
 ///
-/// The caller owns the returned `segments` slice and each segment's
-/// `bytes` slice. Free them together with `freeLayout`.
+/// The returned `Layout` owns the `segments` slice, every segment's
+/// `bytes` buffer, and the `placements` slice. Release all of that
+/// together with `freeLayout`.
 ///
 /// `entry` is left as zero on the returned Layout; the driver is
 /// expected to resolve it from its symbol table and patch the field
@@ -239,6 +315,12 @@ pub fn computeLayout(
     sections: []const reader.Section,
     base_vaddr: u64,
 ) (WriterError || Allocator.Error)!Layout {
+    // Pre-allocate one placement slot per input section; non-allocatable
+    // sections stay at their default `present = false`.
+    const placements = try allocator.alloc(SectionPlacement, sections.len);
+    errdefer allocator.free(placements);
+    for (placements) |*p| p.* = .{};
+
     // Partition allocatable sections into R+X and R+W buckets while
     // preserving input order.
     var rx_indices = std.ArrayList(usize).init(allocator);
@@ -259,7 +341,7 @@ pub fn computeLayout(
     // If any later allocation fails we must free the already-built
     // segment byte buffers.
     errdefer {
-        for (built.items) |seg| allocator.free(@constCast(seg.bytes));
+        for (built.items) |seg| allocator.free(seg.bytes);
         built.deinit();
     }
 
@@ -267,6 +349,7 @@ pub fn computeLayout(
     var next_vaddr: u64 = base_vaddr + PAGE_SIZE;
 
     if (rx_indices.items.len > 0) {
+        const seg_index: u32 = @intCast(built.items.len);
         const seg = try buildSegment(
             allocator,
             sections,
@@ -274,6 +357,8 @@ pub fn computeLayout(
             next_file_off,
             next_vaddr,
             PF_R | PF_X,
+            seg_index,
+            placements,
         );
         try built.append(seg);
         next_file_off = std.mem.alignForward(u64, seg.file_off + seg.file_size, PAGE_SIZE);
@@ -281,6 +366,7 @@ pub fn computeLayout(
     }
 
     if (rw_indices.items.len > 0) {
+        const seg_index: u32 = @intCast(built.items.len);
         const seg = try buildSegment(
             allocator,
             sections,
@@ -288,6 +374,8 @@ pub fn computeLayout(
             next_file_off,
             next_vaddr,
             PF_R | PF_W,
+            seg_index,
+            placements,
         );
         try built.append(seg);
     }
@@ -297,15 +385,17 @@ pub fn computeLayout(
         .entry = 0,
         .base_vaddr = base_vaddr,
         .segments = segments,
+        .placements = placements,
     };
 }
 
 /// Free the heap buffers owned by a `Layout` produced by
 /// `computeLayout`. Safe to call on a `Layout` with an empty
-/// `segments` slice.
+/// `segments` slice. Also frees the `placements` slice.
 pub fn freeLayout(allocator: Allocator, layout: Layout) void {
-    for (layout.segments) |s| allocator.free(@constCast(s.bytes));
-    allocator.free(@constCast(layout.segments));
+    for (layout.segments) |s| allocator.free(s.bytes);
+    allocator.free(layout.segments);
+    if (layout.placements.len != 0) allocator.free(layout.placements);
 }
 
 fn buildSegment(
@@ -315,6 +405,8 @@ fn buildSegment(
     file_off: u64,
     vaddr: u64,
     flags: u32,
+    seg_index: u32,
+    placements: []SectionPlacement,
 ) (WriterError || Allocator.Error)!Segment {
     // First pass: compute offsets inside the segment for every
     // contributing section, honouring sh_addralign.
@@ -347,6 +439,18 @@ fn buildSegment(
     @memset(buf, 0);
     for (indices, 0..) |idx, k| {
         const sec = sections[idx];
+        // Record this section's placement now that the segment's file
+        // offset and vaddr are known. NOBITS gets its segment_offset
+        // recorded too (so callers can locate its memory region), but
+        // `is_nobits = true` signals there's no file-backed buffer.
+        placements[idx] = .{
+            .present = true,
+            .is_nobits = sec.sh_type == reader.SHT_NOBITS,
+            .segment_index = seg_index,
+            .segment_offset = in_off[k],
+            .vaddr = vaddr + in_off[k],
+            .size = sec.sh_size,
+        };
         if (sec.sh_type == reader.SHT_NOBITS) continue;
         if (sec.sh_size == 0) continue;
         const off: usize = @intCast(in_off[k]);
@@ -530,8 +634,8 @@ test "writeEhdr output survives reader.parseHeader rejection for ET_EXEC" {
 test "writePhdrs emits two PT_LOAD entries with expected byte pattern" {
     const testing = std.testing;
 
-    const rx_bytes = [_]u8{ 0xC3, 0x00, 0x00, 0x00 };
-    const rw_bytes = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+    var rx_bytes = [_]u8{ 0xC3, 0x00, 0x00, 0x00 };
+    var rw_bytes = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
     const segs = [_]Segment{
         .{
             .vaddr = 0x400000,
@@ -772,8 +876,8 @@ test "writeExecutable: round-trip file has ELF magic and a PT_LOAD" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const text = [_]u8{ 0xC3, 0x90, 0x90, 0x90 };
-    const segs = [_]Segment{
+    var text = [_]u8{ 0xC3, 0x90, 0x90, 0x90 };
+    var segs = [_]Segment{
         .{
             .vaddr = DEFAULT_BASE_VADDR + PAGE_SIZE,
             .file_off = PAGE_SIZE,
@@ -836,8 +940,8 @@ test "writeExecutable: InvalidLayout when segment overlaps headers" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const text = [_]u8{0xC3};
-    const segs = [_]Segment{
+    var text = [_]u8{0xC3};
+    var segs = [_]Segment{
         .{
             // file_off < ehdr+phdrs should be rejected.
             .vaddr = DEFAULT_BASE_VADDR + 0x40,
@@ -874,7 +978,7 @@ test "writeExecutable: InvalidLayout when segment overlaps headers" {
 // The trailing 0xC3 is the "ret" the task description asked for; the
 // preamble is needed because Linux hands `_start` the raw kernel stack
 // (argc on top), so `ret` alone would jump to argc and segfault.
-const smoke_text = [_]u8{
+var smoke_text = [_]u8{
     0x48, 0x31, 0xff, // xor rdi, rdi
     0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, // mov rax, 60
     0x0f, 0x05, // syscall
@@ -885,7 +989,7 @@ test "writeExecutable smoke: linkable layout with ret byte round-trips" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const segs = [_]Segment{
+    var segs = [_]Segment{
         .{
             .vaddr = DEFAULT_BASE_VADDR + PAGE_SIZE,
             .file_off = PAGE_SIZE,
@@ -927,7 +1031,7 @@ test "writeExecutable smoke: spawned static ELF exits 0 (linux x86-64 only)" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    const segs = [_]Segment{
+    var segs = [_]Segment{
         .{
             .vaddr = DEFAULT_BASE_VADDR + PAGE_SIZE,
             .file_off = PAGE_SIZE,
@@ -966,7 +1070,7 @@ test "writeExecutable smoke: spawned static ELF exits 0 (linux x86-64 only)" {
 
 test "Layout.init wires fields" {
     const testing = std.testing;
-    const text: [3]u8 = .{ 0xC3, 0x00, 0x00 };
+    var text: [3]u8 = .{ 0xC3, 0x00, 0x00 };
     const seg = Segment{
         .vaddr = 0x400000,
         .file_off = 0,
@@ -975,7 +1079,7 @@ test "Layout.init wires fields" {
         .flags = PF_R | PF_X,
         .bytes = &text,
     };
-    const segs = [_]Segment{seg};
+    var segs = [_]Segment{seg};
     const layout = Layout.init(0x401000, 0x400000, &segs);
 
     try testing.expectEqual(@as(u64, 0x401000), layout.entry);
@@ -984,4 +1088,5 @@ test "Layout.init wires fields" {
     try testing.expectEqual(@as(u64, 0x400000), layout.segments[0].vaddr);
     try testing.expectEqual(PF_R | PF_X, layout.segments[0].flags);
     try testing.expectEqualSlices(u8, &text, layout.segments[0].bytes);
+    try testing.expectEqual(@as(usize, 0), layout.placements.len);
 }
