@@ -82,6 +82,39 @@ pub fn applyAbs64(
     std.mem.writeInt(u64, bytes[off..][0..8], value, .little);
 }
 
+/// Apply an `R_X86_64_PC32` relocation: compute `S + A - P` (where
+/// `P = section_addr + offset`, the virtual address of the fixup) and
+/// write the result as a sign-extended little-endian i32 at `offset`.
+///
+/// Returns `Overflow` if the signed displacement falls outside
+/// `[i32.min, i32.max]` (i.e. the target is more than ~2 GiB from the
+/// fixup site). Returns `OutOfBounds` if the 4-byte write range is not
+/// fully inside `bytes`.
+pub fn applyPc32(
+    bytes: []u8,
+    offset: u64,
+    symbol_value: u64,
+    addend: i64,
+    section_addr: u64,
+) RelocationError!void {
+    const off = std.math.cast(usize, offset) orelse return RelocationError.OutOfBounds;
+    if (off > bytes.len or bytes.len - off < 4) return RelocationError.OutOfBounds;
+
+    // Compute S + A - P in i128 so nothing we care about can overflow
+    // during the intermediate calculation.
+    const s: i128 = @intCast(symbol_value);
+    const a: i128 = @intCast(addend);
+    const p_u64 = section_addr +% offset;
+    const p: i128 = @intCast(p_u64);
+    const disp: i128 = s + a - p;
+
+    if (disp < std.math.minInt(i32) or disp > std.math.maxInt(i32)) {
+        return RelocationError.Overflow;
+    }
+    const disp_i32: i32 = @intCast(disp);
+    std.mem.writeInt(i32, bytes[off..][0..4], disp_i32, .little);
+}
+
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
@@ -219,4 +252,123 @@ test "applyAbs64: writes at the very end of the section" {
     try testing.expectEqual(@as(u64, 0xAABB_CCDD_EEFF_0011), got2);
     // Prefix left untouched.
     for (buf2[0..8]) |b| try testing.expectEqual(@as(u8, 0), b);
+}
+
+test "applyPc32: table-driven (positive/negative deltas, boundary)" {
+    const testing = std.testing;
+
+    const Case = struct {
+        section_addr: u64,
+        offset: u64,
+        symbol_value: u64,
+        addend: i64,
+        expected: i32,
+    };
+
+    // P = section_addr + offset; disp = S + A - P.
+    const cases = [_]Case{
+        // Classic call: call rel32, addend -4 on the reloc at
+        // instruction byte 1, target 0x20 bytes away.
+        .{
+            .section_addr = 0x400000,
+            .offset = 0x1,
+            .symbol_value = 0x400020,
+            .addend = -4,
+            // 0x400020 + (-4) - (0x400000 + 1) = 0x20 - 4 - 1 = 0x1b
+            .expected = 0x1b,
+        },
+        // Zero displacement (symbol is right where we're writing).
+        .{
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = 0,
+            .addend = 0,
+            .expected = 0,
+        },
+        // Negative: symbol is earlier than P.
+        .{
+            .section_addr = 0x400000,
+            .offset = 0x8,
+            .symbol_value = 0x400000,
+            .addend = 0,
+            // 0x400000 - (0x400000 + 8) = -8
+            .expected = -8,
+        },
+        // Maximum positive i32 displacement.
+        .{
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = @as(u64, std.math.maxInt(i32)),
+            .addend = 0,
+            .expected = std.math.maxInt(i32),
+        },
+        // Minimum i32 (= -2^31) displacement via negative addend.
+        .{
+            .section_addr = 0,
+            .offset = 0,
+            .symbol_value = 0,
+            .addend = std.math.minInt(i32),
+            .expected = std.math.minInt(i32),
+        },
+    };
+
+    for (cases, 0..) |c, i| {
+        var buf = [_]u8{0xAA} ** 16;
+        try applyPc32(&buf, c.offset, c.symbol_value, c.addend, c.section_addr);
+        const got = std.mem.readInt(
+            i32,
+            buf[@intCast(c.offset)..][0..4],
+            .little,
+        );
+        testing.expectEqual(c.expected, got) catch |err| {
+            std.debug.print("case {}: expected {x} got {x}\n", .{ i, c.expected, got });
+            return err;
+        };
+    }
+}
+
+test "applyPc32: Overflow beyond the ±2GiB boundary" {
+    const testing = std.testing;
+
+    var buf = [_]u8{0} ** 8;
+    // Just past the positive edge: displacement = i32.max + 1.
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyPc32(&buf, 0, @as(u64, std.math.maxInt(i32)) + 1, 0, 0),
+    );
+
+    // Just past the negative edge: displacement = i32.min - 1.
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyPc32(&buf, 0, 0, @as(i64, std.math.minInt(i32)) - 1, 0),
+    );
+
+    // A huge positive symbol far above any reasonable image address.
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyPc32(&buf, 0, 0x1_0000_0000_0000, 0, 0),
+    );
+}
+
+test "applyPc32: OutOfBounds on short section or bad offset" {
+    const testing = std.testing;
+    var tiny = [_]u8{0} ** 3;
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyPc32(&tiny, 0, 0, 0, 0),
+    );
+
+    var four = [_]u8{0} ** 4;
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyPc32(&four, 1, 0, 0, 0),
+    );
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyPc32(&four, 4, 0, 0, 0),
+    );
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyPc32(&four, std.math.maxInt(u64), 0, 0, 0),
+    );
 }
