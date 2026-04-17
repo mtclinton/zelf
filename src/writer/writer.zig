@@ -366,6 +366,82 @@ fn buildSegment(
     };
 }
 
+// -- Executable emission ---------------------------------------------------
+
+/// Write a static ELF64 executable for x86-64 to `out_path`, opened
+/// with mode 0o755. File contents:
+///
+///     [0 .. @sizeOf(reader.Ehdr))                 ELF64 header
+///     [@sizeOf(reader.Ehdr) .. phdrs_end)         program headers
+///     [phdrs_end .. seg0.file_off)                zero padding
+///     [seg0.file_off .. seg0.file_off + filesz0)  segment 0 bytes
+///     [seg0 end .. seg1.file_off)                 zero padding
+///     ...
+///
+/// The layout's `entry` field is written into `e_entry`. All segments
+/// in `layout.segments` are emitted as `PT_LOAD` program headers in
+/// order.
+///
+/// Returns after the file is fully written and synced to disk.
+pub fn writeExecutable(
+    allocator: Allocator,
+    out_path: []const u8,
+    layout: Layout,
+) !void {
+    _ = allocator; // reserved for future use (dynamic buffering, etc.)
+
+    if (layout.segments.len > std.math.maxInt(u16)) {
+        return WriterError.TooManySegments;
+    }
+    const phnum: u16 = @intCast(layout.segments.len);
+
+    const ehdr_size: u64 = @sizeOf(reader.Ehdr);
+    const phdrs_size: u64 = @as(u64, phnum) * @as(u64, @sizeOf(Phdr));
+    const headers_end: u64 = ehdr_size + phdrs_size;
+
+    // Sanity: every segment's file_off must sit at or after the
+    // program-header block so we never overwrite it with padding.
+    for (layout.segments) |s| {
+        if (s.file_off < headers_end) return WriterError.InvalidLayout;
+        if (s.mem_size < s.file_size) return WriterError.InvalidLayout;
+    }
+
+    const dir = std.fs.cwd();
+    // 0o755: rwxr-xr-x, the conventional mode for an executable.
+    var file = try dir.createFile(out_path, .{ .mode = 0o755, .truncate = true });
+    defer file.close();
+
+    var bw = std.io.bufferedWriter(file.writer());
+    const w = bw.writer();
+
+    try writeEhdr(w, layout.entry, ehdr_size, phnum);
+    try writePhdrs(w, layout.segments);
+
+    // Walk segments in order, padding with zeros between them.
+    var cursor: u64 = headers_end;
+    for (layout.segments) |s| {
+        if (s.file_off < cursor) return WriterError.InvalidLayout;
+        if (s.file_off > cursor) {
+            try writeZeros(w, s.file_off - cursor);
+        }
+        try w.writeAll(s.bytes[0..@intCast(s.file_size)]);
+        cursor = s.file_off + s.file_size;
+    }
+
+    try bw.flush();
+    try file.sync();
+}
+
+fn writeZeros(w: anytype, count: u64) !void {
+    var zeros = [_]u8{0} ** 256;
+    var remaining = count;
+    while (remaining > 0) {
+        const n: usize = @intCast(@min(remaining, zeros.len));
+        try w.writeAll(zeros[0..n]);
+        remaining -= n;
+    }
+}
+
 // -- Tests -----------------------------------------------------------------
 
 test "PT_* constants match ELF spec" {
@@ -690,6 +766,102 @@ test "computeLayout skips non-SHF_ALLOC sections" {
 
     try testing.expectEqual(@as(usize, 1), layout.segments.len);
     try testing.expectEqual(@as(u64, 1), layout.segments[0].file_size);
+}
+
+test "writeExecutable: round-trip file has ELF magic and a PT_LOAD" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const text = [_]u8{ 0xC3, 0x90, 0x90, 0x90 };
+    const segs = [_]Segment{
+        .{
+            .vaddr = DEFAULT_BASE_VADDR + PAGE_SIZE,
+            .file_off = PAGE_SIZE,
+            .file_size = text.len,
+            .mem_size = text.len,
+            .flags = PF_R | PF_X,
+            .bytes = &text,
+        },
+    };
+    const layout = Layout{
+        .entry = DEFAULT_BASE_VADDR + PAGE_SIZE,
+        .base_vaddr = DEFAULT_BASE_VADDR,
+        .segments = &segs,
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const out_path = try std.fs.path.join(allocator, &.{ path, "test.elf" });
+    defer allocator.free(out_path);
+
+    try writeExecutable(allocator, out_path, layout);
+
+    // Read the whole file back.
+    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    defer allocator.free(bytes);
+
+    // ELF magic on disk.
+    try testing.expect(bytes.len >= PAGE_SIZE + text.len);
+    try testing.expectEqual(@as(u8, 0x7f), bytes[0]);
+    try testing.expectEqual(@as(u8, 'E'), bytes[1]);
+    try testing.expectEqual(@as(u8, 'L'), bytes[2]);
+    try testing.expectEqual(@as(u8, 'F'), bytes[3]);
+
+    // Parse ehdr manually.
+    var ehdr: reader.Ehdr = undefined;
+    @memcpy(std.mem.asBytes(&ehdr), bytes[0..@sizeOf(reader.Ehdr)]);
+    try testing.expectEqual(ET_EXEC, ehdr.e_type);
+    try testing.expectEqual(EM_X86_64, ehdr.e_machine);
+    try testing.expectEqual(@as(u16, 1), ehdr.e_phnum);
+    try testing.expectEqual(@as(u64, @sizeOf(reader.Ehdr)), ehdr.e_phoff);
+    try testing.expectEqual(layout.entry, ehdr.e_entry);
+
+    // Parse first phdr.
+    var ph: Phdr = undefined;
+    const ph_off: usize = @intCast(ehdr.e_phoff);
+    @memcpy(std.mem.asBytes(&ph), bytes[ph_off..][0..@sizeOf(Phdr)]);
+    try testing.expectEqual(PT_LOAD, ph.p_type);
+    try testing.expectEqual(PF_R | PF_X, ph.p_flags);
+    try testing.expectEqual(@as(u64, PAGE_SIZE), ph.p_offset);
+    try testing.expectEqual(layout.segments[0].vaddr, ph.p_vaddr);
+    try testing.expectEqual(@as(u64, text.len), ph.p_filesz);
+
+    // Segment payload at file_off.
+    try testing.expectEqualSlices(u8, &text, bytes[PAGE_SIZE .. PAGE_SIZE + text.len]);
+}
+
+test "writeExecutable: InvalidLayout when segment overlaps headers" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const text = [_]u8{0xC3};
+    const segs = [_]Segment{
+        .{
+            // file_off < ehdr+phdrs should be rejected.
+            .vaddr = DEFAULT_BASE_VADDR + 0x40,
+            .file_off = 0x40,
+            .file_size = text.len,
+            .mem_size = text.len,
+            .flags = PF_R | PF_X,
+            .bytes = &text,
+        },
+    };
+    const layout = Layout{
+        .entry = DEFAULT_BASE_VADDR,
+        .base_vaddr = DEFAULT_BASE_VADDR,
+        .segments = &segs,
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const out_path = try std.fs.path.join(allocator, &.{ path, "bad.elf" });
+    defer allocator.free(out_path);
+
+    try testing.expectError(WriterError.InvalidLayout, writeExecutable(allocator, out_path, layout));
 }
 
 test "Layout.init wires fields" {
