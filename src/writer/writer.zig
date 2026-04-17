@@ -126,6 +126,59 @@ pub const Layout = struct {
     }
 };
 
+// -- Header emission -------------------------------------------------------
+
+/// Emit a 64-byte ELF64 executable header for x86-64 to `out`.
+///
+/// The produced header always has:
+///   * `e_ident`   = ELF magic, 64-bit LE, version 1, SysV OSABI
+///   * `e_type`    = `ET_EXEC`
+///   * `e_machine` = `EM_X86_64`
+///   * `e_version` = `EV_CURRENT`
+///   * `e_ehsize`  = 64
+///   * `e_phentsize` = `@sizeOf(Phdr)` (56)
+///   * `e_phnum`   = `phnum`
+///   * `e_phoff`   = `phoff`
+///   * `e_entry`   = `entry`
+///   * `e_shoff`/`e_shnum`/`e_shstrndx` = 0 (we emit no section header
+///     table in the output).
+///
+/// `out` is any writer that accepts `writeAll([]const u8)`.
+pub fn writeEhdr(
+    out: anytype,
+    entry: u64,
+    phoff: u64,
+    phnum: u16,
+) !void {
+    var ehdr = std.mem.zeroes(reader.Ehdr);
+    ehdr.e_ident[reader.EI_MAG0] = reader.ELFMAG0;
+    ehdr.e_ident[reader.EI_MAG1] = reader.ELFMAG1;
+    ehdr.e_ident[reader.EI_MAG2] = reader.ELFMAG2;
+    ehdr.e_ident[reader.EI_MAG3] = reader.ELFMAG3;
+    ehdr.e_ident[reader.EI_CLASS] = reader.ELFCLASS64;
+    ehdr.e_ident[reader.EI_DATA] = reader.ELFDATA2LSB;
+    ehdr.e_ident[reader.EI_VERSION] = reader.EV_CURRENT;
+    // e_ident[7..16] left zero: OSABI=SysV, ABIVERSION=0, pad=0.
+
+    ehdr.e_type = ET_EXEC;
+    ehdr.e_machine = EM_X86_64;
+    ehdr.e_version = EV_CURRENT;
+    ehdr.e_entry = entry;
+    ehdr.e_phoff = phoff;
+    ehdr.e_shoff = 0;
+    ehdr.e_flags = 0;
+    ehdr.e_ehsize = @sizeOf(reader.Ehdr);
+    ehdr.e_phentsize = @sizeOf(Phdr);
+    ehdr.e_phnum = phnum;
+    ehdr.e_shentsize = 0;
+    ehdr.e_shnum = 0;
+    ehdr.e_shstrndx = 0;
+
+    // ELF is little-endian on x86-64 and so is the host; the extern
+    // struct layout matches the on-disk format byte-for-byte.
+    try out.writeAll(std.mem.asBytes(&ehdr));
+}
+
 // -- Tests -----------------------------------------------------------------
 
 test "PT_* constants match ELF spec" {
@@ -163,6 +216,52 @@ test "page size and default base vaddr" {
 
 test "Phdr size is 56 bytes" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(Phdr));
+}
+
+test "writeEhdr emits a valid 64-byte ELF64 executable header" {
+    const testing = std.testing;
+    var buf: [@sizeOf(reader.Ehdr)]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeEhdr(fbs.writer(), 0x401000, 64, 2);
+    try testing.expectEqual(@as(usize, @sizeOf(reader.Ehdr)), fbs.pos);
+
+    // e_ident magic and class/data/version.
+    try testing.expectEqual(@as(u8, 0x7f), buf[reader.EI_MAG0]);
+    try testing.expectEqual(@as(u8, 'E'), buf[reader.EI_MAG1]);
+    try testing.expectEqual(@as(u8, 'L'), buf[reader.EI_MAG2]);
+    try testing.expectEqual(@as(u8, 'F'), buf[reader.EI_MAG3]);
+    try testing.expectEqual(reader.ELFCLASS64, buf[reader.EI_CLASS]);
+    try testing.expectEqual(reader.ELFDATA2LSB, buf[reader.EI_DATA]);
+    try testing.expectEqual(reader.EV_CURRENT, buf[reader.EI_VERSION]);
+
+    // Parse the struct back byte-for-byte and check every numeric field.
+    var parsed: reader.Ehdr = undefined;
+    @memcpy(std.mem.asBytes(&parsed), &buf);
+
+    try testing.expectEqual(ET_EXEC, parsed.e_type);
+    try testing.expectEqual(EM_X86_64, parsed.e_machine);
+    try testing.expectEqual(@as(u32, 1), parsed.e_version);
+    try testing.expectEqual(@as(u64, 0x401000), parsed.e_entry);
+    try testing.expectEqual(@as(u64, 64), parsed.e_phoff);
+    try testing.expectEqual(@as(u64, 0), parsed.e_shoff);
+    try testing.expectEqual(@as(u32, 0), parsed.e_flags);
+    try testing.expectEqual(@as(u16, 64), parsed.e_ehsize);
+    try testing.expectEqual(@as(u16, 56), parsed.e_phentsize);
+    try testing.expectEqual(@as(u16, 2), parsed.e_phnum);
+    try testing.expectEqual(@as(u16, 0), parsed.e_shentsize);
+    try testing.expectEqual(@as(u16, 0), parsed.e_shnum);
+    try testing.expectEqual(@as(u16, 0), parsed.e_shstrndx);
+}
+
+test "writeEhdr output survives reader.parseHeader rejection for ET_EXEC" {
+    // parseHeader is for ET_REL objects; sanity-check that the only
+    // reason it rejects our output is the e_type, proving the rest of
+    // the identification bytes are well-formed.
+    const testing = std.testing;
+    var buf: [@sizeOf(reader.Ehdr)]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeEhdr(fbs.writer(), 0, 0, 0);
+    try testing.expectError(reader.ParseError.UnsupportedType, reader.parseHeader(&buf));
 }
 
 test "Layout.init wires fields" {
