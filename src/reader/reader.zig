@@ -337,6 +337,81 @@ pub fn parseSections(
     return sections;
 }
 
+// -- Symbol table ----------------------------------------------------------
+
+/// Decoded symbol-table entry. `name` aliases the input buffer's `.strtab`
+/// section and is the empty string when `st_name == 0`.
+pub const Symbol = struct {
+    name: []const u8,
+    value: u64,
+    size: u64,
+    bind: u8,
+    type: u8,
+    shndx: u16,
+
+    pub fn isDefined(self: Symbol) bool {
+        return self.shndx != SHN_UNDEF;
+    }
+};
+
+/// Parse the (single) SHT_SYMTAB section into a slice of `Symbol`.
+/// If no SHT_SYMTAB is present, returns an empty slice. The `sections`
+/// argument is the one produced by `parseSections`.
+pub fn parseSymbols(
+    allocator: Allocator,
+    bytes: []const u8,
+    sections: []const Section,
+) (ParseError || Allocator.Error)![]Symbol {
+    var symtab_idx: ?usize = null;
+    for (sections, 0..) |s, i| {
+        if (s.sh_type == SHT_SYMTAB) {
+            if (symtab_idx != null) return ParseError.InvalidSymbolTable;
+            symtab_idx = i;
+        }
+    }
+    const idx = symtab_idx orelse return allocator.alloc(Symbol, 0);
+    const symtab = sections[idx];
+
+    if (symtab.sh_entsize != @sizeOf(Sym)) return ParseError.InvalidSymbolTable;
+    if (symtab.bytes.len % @sizeOf(Sym) != 0) return ParseError.InvalidSymbolTable;
+
+    // Resolve the linked .strtab.
+    const link: usize = symtab.sh_link;
+    if (link >= sections.len) return ParseError.InvalidSymbolTable;
+    const strtab_sec = sections[link];
+    if (strtab_sec.sh_type != SHT_STRTAB) return ParseError.InvalidSymbolTable;
+    const strtab = strtab_sec.bytes;
+    _ = bytes; // retained for parallelism with parseSections; strings live in strtab_sec.bytes
+
+    const count = symtab.bytes.len / @sizeOf(Sym);
+    const out = try allocator.alloc(Symbol, count);
+    errdefer allocator.free(out);
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var raw: Sym = undefined;
+        const off = i * @sizeOf(Sym);
+        @memcpy(std.mem.asBytes(&raw), symtab.bytes[off..][0..@sizeOf(Sym)]);
+
+        const name: []const u8 = if (raw.st_name == 0)
+            ""
+        else blk: {
+            const r = stringAt(strtab, raw.st_name);
+            if (r) |s| break :blk s else |_| return ParseError.InvalidSymbolTable;
+        };
+
+        out[i] = .{
+            .name = name,
+            .value = raw.st_value,
+            .size = raw.st_size,
+            .bind = stBind(raw.st_info),
+            .type = stType(raw.st_info),
+            .shndx = raw.st_shndx,
+        };
+    }
+    return out;
+}
+
 fn sectionViewFromShdr(bytes: []const u8, sh: Shdr) ParseError![]const u8 {
     if (sh.sh_type == SHT_NOBITS or sh.sh_size == 0) {
         return bytes[0..0];
@@ -828,4 +903,74 @@ test "parseSections: parses fixture and resolves names" {
     // .rela.text is sh_link -> symtab, sh_info -> .text.
     try testing.expectEqual(@as(u32, 4), sections[fx.rela_text_index].sh_link);
     try testing.expectEqual(@as(u32, 1), sections[fx.rela_text_index].sh_info);
+}
+
+test "parseSymbols: resolves names, bind/type, and is_defined" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const fx = try buildFixtureObject(allocator);
+    defer allocator.free(fx.bytes);
+
+    const ehdr = try parseHeader(fx.bytes);
+    const sections = try parseSections(allocator, fx.bytes, ehdr);
+    defer allocator.free(sections);
+    const symbols = try parseSymbols(allocator, fx.bytes, sections);
+    defer allocator.free(symbols);
+
+    try testing.expectEqual(@as(usize, 5), symbols.len);
+
+    // [0] null symbol
+    try testing.expectEqualStrings("", symbols[0].name);
+    try testing.expect(!symbols[0].isDefined());
+
+    // [1] SECTION for .text (name is empty by convention)
+    try testing.expectEqualStrings("", symbols[1].name);
+    try testing.expectEqual(STT_SECTION, symbols[1].type);
+    try testing.expectEqual(STB_LOCAL, symbols[1].bind);
+    try testing.expect(symbols[1].isDefined());
+
+    // [2] _start, global func in .text
+    try testing.expectEqualStrings("_start", symbols[2].name);
+    try testing.expectEqual(STB_GLOBAL, symbols[2].bind);
+    try testing.expectEqual(STT_FUNC, symbols[2].type);
+    try testing.expectEqual(@as(u16, 1), symbols[2].shndx);
+    try testing.expect(symbols[2].isDefined());
+    try testing.expectEqual(@as(u64, fixture_text.len), symbols[2].size);
+
+    // [3] glob, global object in .data
+    try testing.expectEqualStrings("glob", symbols[3].name);
+    try testing.expectEqual(STT_OBJECT, symbols[3].type);
+    try testing.expectEqual(@as(u16, 2), symbols[3].shndx);
+    try testing.expect(symbols[3].isDefined());
+
+    // [4] undef, global NOTYPE, SHN_UNDEF
+    try testing.expectEqualStrings("undef", symbols[4].name);
+    try testing.expectEqual(STT_NOTYPE, symbols[4].type);
+    try testing.expectEqual(SHN_UNDEF, symbols[4].shndx);
+    try testing.expect(!symbols[4].isDefined());
+}
+
+test "parseSymbols: returns empty slice when no SHT_SYMTAB" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const only_null = [_]Section{
+        .{
+            .name = "",
+            .sh_type = SHT_NULL,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = 0,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 0,
+            .sh_entsize = 0,
+            .bytes = &.{},
+        },
+    };
+    const syms = try parseSymbols(allocator, &.{}, &only_null);
+    defer allocator.free(syms);
+    try testing.expectEqual(@as(usize, 0), syms.len);
 }
