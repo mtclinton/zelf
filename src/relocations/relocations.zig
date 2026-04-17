@@ -115,6 +115,49 @@ pub fn applyPc32(
     std.mem.writeInt(i32, bytes[off..][0..4], disp_i32, .little);
 }
 
+/// Apply an `R_X86_64_PLT32` relocation. In a dynamic link this would
+/// resolve through a PLT entry; in a static link there is no PLT and
+/// the relocation reduces to the same math as `R_X86_64_PC32`:
+/// `S + A - P` as a sign-extended i32. We forward directly.
+///
+/// This is a standard static-link shortcut: `ld -static` and tools
+/// like `mold -static` treat PLT32 and PC32 identically when no PLT
+/// is being emitted.
+pub fn applyPlt32(
+    bytes: []u8,
+    offset: u64,
+    symbol_value: u64,
+    addend: i64,
+    section_addr: u64,
+) RelocationError!void {
+    return applyPc32(bytes, offset, symbol_value, addend, section_addr);
+}
+
+/// Apply an `R_X86_64_GOTPCREL` relocation.
+///
+/// The psABI defines this as `G + GOT + A - P` where `G + GOT` is the
+/// virtual address of the target's GOT entry. In a fully static link
+/// with no runtime GOT, we take the standard shortcut of treating the
+/// symbol value itself as the GOT entry's effective address — i.e.
+/// computing `S + A - P` the same way as PC32. This changes the
+/// semantics of instructions like `mov foo@GOTPCREL(%rip), %rax`
+/// (which load the address) into an effective `lea`, and matches what
+/// `-no-pie -static` linkers do when the referenced symbol is local.
+///
+/// Limitation: this is correct when upstream code has been compiled
+/// with GOTPCREL relaxation in mind (the common case for Linux static
+/// executables with -fno-PIE), but does *not* generate a real GOT
+/// entry. A future dynamic linker mode would need a distinct path.
+pub fn applyGotpcrel32(
+    bytes: []u8,
+    offset: u64,
+    symbol_value: u64,
+    addend: i64,
+    section_addr: u64,
+) RelocationError!void {
+    return applyPc32(bytes, offset, symbol_value, addend, section_addr);
+}
+
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
@@ -370,5 +413,80 @@ test "applyPc32: OutOfBounds on short section or bad offset" {
     try testing.expectError(
         RelocationError.OutOfBounds,
         applyPc32(&four, std.math.maxInt(u64), 0, 0, 0),
+    );
+}
+
+test "applyPlt32: agrees with applyPc32 across inputs" {
+    const testing = std.testing;
+
+    const Case = struct {
+        section_addr: u64,
+        offset: u64,
+        symbol_value: u64,
+        addend: i64,
+    };
+    const cases = [_]Case{
+        .{ .section_addr = 0x400000, .offset = 0x1, .symbol_value = 0x401000, .addend = -4 },
+        .{ .section_addr = 0, .offset = 0, .symbol_value = 0, .addend = 0 },
+        .{ .section_addr = 0x500000, .offset = 0xc, .symbol_value = 0x4ffff0, .addend = -4 },
+    };
+
+    for (cases) |c| {
+        var buf_pc = [_]u8{0xAA} ** 16;
+        var buf_plt = [_]u8{0xAA} ** 16;
+        try applyPc32(&buf_pc, c.offset, c.symbol_value, c.addend, c.section_addr);
+        try applyPlt32(&buf_plt, c.offset, c.symbol_value, c.addend, c.section_addr);
+        try testing.expectEqualSlices(u8, &buf_pc, &buf_plt);
+    }
+}
+
+test "applyPlt32: Overflow and OutOfBounds match PC32 semantics" {
+    const testing = std.testing;
+    var buf = [_]u8{0} ** 8;
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyPlt32(&buf, 0, 0x1_0000_0000_0000, 0, 0),
+    );
+    var tiny = [_]u8{0} ** 3;
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyPlt32(&tiny, 0, 0, 0, 0),
+    );
+}
+
+test "applyGotpcrel32: reduces to PC32 in the static-link shortcut" {
+    const testing = std.testing;
+
+    // `mov foo@GOTPCREL(%rip), %rax` pattern: 7-byte instruction with
+    // the reloc at byte 3 and addend -4 so the displacement points
+    // from the next-instruction PC to the symbol.
+    var buf = [_]u8{ 0x48, 0x8b, 0x05, 0, 0, 0, 0 };
+    const section_addr: u64 = 0x401000;
+    const offset: u64 = 3;
+    const symbol_value: u64 = 0x402020;
+    const addend: i64 = -4;
+
+    try applyGotpcrel32(&buf, offset, symbol_value, addend, section_addr);
+    const got = std.mem.readInt(i32, buf[3..7], .little);
+    // disp = 0x402020 - 4 - (0x401000 + 3) = 0x1019
+    try testing.expectEqual(@as(i32, 0x1019), got);
+
+    // Agrees with applyPc32 byte-for-byte.
+    var buf_pc = [_]u8{ 0x48, 0x8b, 0x05, 0, 0, 0, 0 };
+    try applyPc32(&buf_pc, offset, symbol_value, addend, section_addr);
+    try testing.expectEqualSlices(u8, &buf, &buf_pc);
+}
+
+test "applyGotpcrel32: Overflow and OutOfBounds" {
+    const testing = std.testing;
+    var buf = [_]u8{0} ** 8;
+    try testing.expectError(
+        RelocationError.Overflow,
+        applyGotpcrel32(&buf, 0, 0, @as(i64, std.math.minInt(i32)) - 1, 0),
+    );
+    var short = [_]u8{0} ** 2;
+    try testing.expectError(
+        RelocationError.OutOfBounds,
+        applyGotpcrel32(&short, 0, 0, 0, 0),
     );
 }
