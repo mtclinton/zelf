@@ -412,6 +412,68 @@ pub fn parseSymbols(
     return out;
 }
 
+// -- Relocations -----------------------------------------------------------
+
+/// Decoded RELA entry. x86-64 never uses REL (implicit-addend) relocations,
+/// so we only surface the RELA form.
+pub const Relocation = struct {
+    /// Offset into the target section where the fixup is written.
+    offset: u64,
+    /// Index into the object's symbol table.
+    symbol_index: u32,
+    /// R_X86_64_* relocation type.
+    type: u32,
+    /// Explicit addend.
+    addend: i64,
+    /// Section index this relocation applies to (from the SHT_RELA
+    /// section's `sh_info`).
+    target_section: u32,
+};
+
+/// Parse every `SHT_RELA` section in the object into a single flat slice
+/// of `Relocation`. Relocations from different SHT_RELA sections are
+/// concatenated in section order; use `target_section` to identify
+/// which input section a fixup belongs to.
+pub fn parseRelocations(
+    allocator: Allocator,
+    bytes: []const u8,
+    sections: []const Section,
+) (ParseError || Allocator.Error)![]Relocation {
+    _ = bytes;
+
+    // First pass: count.
+    var total: usize = 0;
+    for (sections) |s| {
+        if (s.sh_type != SHT_RELA) continue;
+        if (s.sh_entsize != @sizeOf(Rela)) return ParseError.InvalidRelocationTable;
+        if (s.bytes.len % @sizeOf(Rela) != 0) return ParseError.InvalidRelocationTable;
+        total += s.bytes.len / @sizeOf(Rela);
+    }
+
+    const out = try allocator.alloc(Relocation, total);
+    errdefer allocator.free(out);
+
+    var cursor: usize = 0;
+    for (sections) |s| {
+        if (s.sh_type != SHT_RELA) continue;
+        const n = s.bytes.len / @sizeOf(Rela);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            var raw: Rela = undefined;
+            @memcpy(std.mem.asBytes(&raw), s.bytes[i * @sizeOf(Rela) ..][0..@sizeOf(Rela)]);
+            out[cursor] = .{
+                .offset = raw.r_offset,
+                .symbol_index = relaSym(raw.r_info),
+                .type = relaType(raw.r_info),
+                .addend = raw.r_addend,
+                .target_section = s.sh_info,
+            };
+            cursor += 1;
+        }
+    }
+    return out;
+}
+
 fn sectionViewFromShdr(bytes: []const u8, sh: Shdr) ParseError![]const u8 {
     if (sh.sh_type == SHT_NOBITS or sh.sh_size == 0) {
         return bytes[0..0];
@@ -949,6 +1011,84 @@ test "parseSymbols: resolves names, bind/type, and is_defined" {
     try testing.expectEqual(STT_NOTYPE, symbols[4].type);
     try testing.expectEqual(SHN_UNDEF, symbols[4].shndx);
     try testing.expect(!symbols[4].isDefined());
+}
+
+test "parseRelocations: extracts RELA entries with target_section" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const fx = try buildFixtureObject(allocator);
+    defer allocator.free(fx.bytes);
+
+    const ehdr = try parseHeader(fx.bytes);
+    const sections = try parseSections(allocator, fx.bytes, ehdr);
+    defer allocator.free(sections);
+
+    const relocs = try parseRelocations(allocator, fx.bytes, sections);
+    defer allocator.free(relocs);
+
+    try testing.expectEqual(@as(usize, 1), relocs.len);
+    try testing.expectEqual(@as(u64, 3), relocs[0].offset);
+    try testing.expectEqual(@as(u32, 4), relocs[0].symbol_index);
+    try testing.expectEqual(R_X86_64_PC32, relocs[0].type);
+    try testing.expectEqual(@as(i64, -4), relocs[0].addend);
+    try testing.expectEqual(@as(u32, 1), relocs[0].target_section); // .text
+}
+
+test "parseRelocations: table-driven over R_X86_64_{64,PC32,PLT32}" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const Case = struct {
+        rel_type: u32,
+        sym: u32,
+        offset: u64,
+        addend: i64,
+    };
+    const cases = [_]Case{
+        .{ .rel_type = R_X86_64_64, .sym = 7, .offset = 0x10, .addend = 0 },
+        .{ .rel_type = R_X86_64_PC32, .sym = 2, .offset = 0x20, .addend = -4 },
+        .{ .rel_type = R_X86_64_PLT32, .sym = 3, .offset = 0x40, .addend = -4 },
+    };
+
+    // Craft a SHT_RELA section in a bare buffer and feed it through.
+    var buf: [cases.len * @sizeOf(Rela)]u8 = undefined;
+    for (cases, 0..) |c, i| {
+        var rela = Rela{
+            .r_offset = c.offset,
+            .r_info = relaInfo(c.sym, c.rel_type),
+            .r_addend = c.addend,
+        };
+        @memcpy(buf[i * @sizeOf(Rela) ..][0..@sizeOf(Rela)], std.mem.asBytes(&rela));
+    }
+
+    const sections = [_]Section{
+        .{
+            .name = ".rela.text",
+            .sh_type = SHT_RELA,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = buf.len,
+            .sh_link = 0,
+            .sh_info = 42, // arbitrary target section index we can check
+            .sh_addralign = 8,
+            .sh_entsize = @sizeOf(Rela),
+            .bytes = &buf,
+        },
+    };
+
+    const relocs = try parseRelocations(allocator, &.{}, &sections);
+    defer allocator.free(relocs);
+
+    try testing.expectEqual(cases.len, relocs.len);
+    for (cases, 0..) |c, i| {
+        try testing.expectEqual(c.rel_type, relocs[i].type);
+        try testing.expectEqual(c.sym, relocs[i].symbol_index);
+        try testing.expectEqual(c.offset, relocs[i].offset);
+        try testing.expectEqual(c.addend, relocs[i].addend);
+        try testing.expectEqual(@as(u32, 42), relocs[i].target_section);
+    }
 }
 
 test "parseSymbols: returns empty slice when no SHT_SYMTAB" {
