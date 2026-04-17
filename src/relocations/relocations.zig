@@ -999,3 +999,57 @@ test "applyAll: stops at the first failing fixup (Overflow)" {
     // Second fixup's bytes remained filler.
     for (text[8..12]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
 }
+
+test "applyAll: routes fixups to distinct target sections by index" {
+    const testing = std.testing;
+
+    // Realistic cli.link shape: `.text` lives at 0x401000, `.data` at
+    // 0x402000. We dispatch one PC32 into `.text` and one ABS64 into
+    // `.data`, interleaving section indices and confirming each write
+    // lands in its own buffer (and the unused sections stay untouched).
+    var text = [_]u8{0xAA} ** 16;
+    var data = [_]u8{0xBB} ** 16;
+
+    // Lay out seven section slots so `.text = 2` and `.data = 5` are
+    // non-adjacent and both surrounded by `present = false` slots
+    // (SHT_NULL / SHT_STRTAB / .symtab style entries).
+    var ctx = [_]SectionTarget{
+        .{}, // 0: SHN_UNDEF placeholder
+        .{}, // 1: absent
+        .{ .bytes = &text, .addr = 0x401000, .present = true }, // 2: .text
+        .{}, // 3: absent
+        .{}, // 4: absent
+        .{ .bytes = &data, .addr = 0x402000, .present = true }, // 5: .data
+        .{}, // 6: absent
+    };
+
+    const symbols = [_]u64{ 0x401040, 0xdead_beef_cafe_babe };
+
+    const relocs = [_]reader.Relocation{
+        // PC32 in .text at offset 1, targeting symbol 0 with addend -4.
+        // disp = 0x401040 - 4 - (0x401000 + 1) = 0x3b
+        .{ .offset = 1, .symbol_index = 0, .type = reader.R_X86_64_PC32, .addend = -4, .target_section = 2 },
+        // ABS64 in .data at offset 8, targeting symbol 1.
+        .{ .offset = 8, .symbol_index = 1, .type = reader.R_X86_64_64, .addend = 0, .target_section = 5 },
+        // PC32 back in .text at offset 8: disp = symbol0 - (0x401000+8) - 4 = 0x34
+        .{ .offset = 8, .symbol_index = 0, .type = reader.R_X86_64_PC32, .addend = -4, .target_section = 2 },
+    };
+
+    try applyAll(&ctx, &relocs, &symbols);
+
+    // .text[1..5] holds the first PC32.
+    try testing.expectEqual(@as(i32, 0x3b), std.mem.readInt(i32, text[1..5], .little));
+    // .text[8..12] holds the second PC32.
+    try testing.expectEqual(@as(i32, 0x34), std.mem.readInt(i32, text[8..12], .little));
+    // .text filler outside both write windows is intact.
+    try testing.expectEqual(@as(u8, 0xAA), text[0]);
+    for (text[5..8]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
+    for (text[12..16]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
+
+    // .data[8..16] holds the ABS64, prefix/suffix untouched.
+    try testing.expectEqual(
+        @as(u64, 0xdead_beef_cafe_babe),
+        std.mem.readInt(u64, data[8..16], .little),
+    );
+    for (data[0..8]) |b| try testing.expectEqual(@as(u8, 0xBB), b);
+}
