@@ -188,6 +188,84 @@ comptime {
     std.debug.assert(@sizeOf(Rela) == 24);
 }
 
+// -- Errors ----------------------------------------------------------------
+
+pub const ParseError = error{
+    TruncatedInput,
+    BadElfMagic,
+    UnsupportedClass,
+    UnsupportedEndian,
+    UnsupportedElfVersion,
+    UnsupportedType,
+    UnsupportedMachine,
+    InvalidSectionTable,
+    InvalidStringTable,
+    InvalidSymbolTable,
+    InvalidRelocationTable,
+    BadSectionIndex,
+    BadStringOffset,
+};
+
+/// Parse and validate an ELF64 file header from the beginning of `bytes`.
+/// Only accepts 64-bit little-endian ET_REL / EM_X86_64 objects.
+pub fn parseHeader(bytes: []const u8) ParseError!Ehdr {
+    if (bytes.len < @sizeOf(Ehdr)) return ParseError.TruncatedInput;
+
+    // Validate e_ident before copying the struct out so we emit a precise
+    // error on the first problem found.
+    if (bytes[EI_MAG0] != ELFMAG0 or
+        bytes[EI_MAG1] != ELFMAG1 or
+        bytes[EI_MAG2] != ELFMAG2 or
+        bytes[EI_MAG3] != ELFMAG3)
+    {
+        return ParseError.BadElfMagic;
+    }
+    if (bytes[EI_CLASS] != ELFCLASS64) return ParseError.UnsupportedClass;
+    if (bytes[EI_DATA] != ELFDATA2LSB) return ParseError.UnsupportedEndian;
+    if (bytes[EI_VERSION] != EV_CURRENT) return ParseError.UnsupportedElfVersion;
+
+    // Safe: ELF is LE, host is LE on the supported targets, and the file
+    // layout matches the extern struct. Copy via @memcpy rather than a
+    // pointer cast to avoid alignment UB on unaligned input buffers.
+    var ehdr: Ehdr = undefined;
+    @memcpy(std.mem.asBytes(&ehdr), bytes[0..@sizeOf(Ehdr)]);
+
+    if (ehdr.e_type != ET_REL) return ParseError.UnsupportedType;
+    if (ehdr.e_machine != EM_X86_64) return ParseError.UnsupportedMachine;
+    if (ehdr.e_version != EV_CURRENT) return ParseError.UnsupportedElfVersion;
+
+    return ehdr;
+}
+
+// -- Test helpers ----------------------------------------------------------
+
+/// Build a minimal valid Ehdr byte slice suitable for parseHeader tests.
+/// The returned memory is a pointer to a `static`-scoped array; callers
+/// may copy it and patch individual bytes to exercise rejection paths.
+fn makeValidEhdrBytes() [@sizeOf(Ehdr)]u8 {
+    var out = std.mem.zeroes([@sizeOf(Ehdr)]u8);
+    out[EI_MAG0] = ELFMAG0;
+    out[EI_MAG1] = ELFMAG1;
+    out[EI_MAG2] = ELFMAG2;
+    out[EI_MAG3] = ELFMAG3;
+    out[EI_CLASS] = ELFCLASS64;
+    out[EI_DATA] = ELFDATA2LSB;
+    out[EI_VERSION] = EV_CURRENT;
+
+    // e_type = ET_REL (u16 LE at offset 16)
+    std.mem.writeInt(u16, out[16..18], ET_REL, .little);
+    // e_machine = EM_X86_64 (u16 LE at offset 18)
+    std.mem.writeInt(u16, out[18..20], EM_X86_64, .little);
+    // e_version = EV_CURRENT (u32 LE at offset 20)
+    std.mem.writeInt(u32, out[20..24], @as(u32, EV_CURRENT), .little);
+    // e_ehsize = 64
+    std.mem.writeInt(u16, out[52..54], @sizeOf(Ehdr), .little);
+    // e_shentsize = 64
+    std.mem.writeInt(u16, out[58..60], @sizeOf(Shdr), .little);
+
+    return out;
+}
+
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
@@ -281,4 +359,103 @@ test "struct sizes are correct" {
     try testing.expectEqual(@as(usize, 64), @sizeOf(Shdr));
     try testing.expectEqual(@as(usize, 24), @sizeOf(Sym));
     try testing.expectEqual(@as(usize, 24), @sizeOf(Rela));
+}
+
+test "parseHeader: happy path on a valid ET_REL x86-64 header" {
+    const testing = std.testing;
+    const bytes = makeValidEhdrBytes();
+    const ehdr = try parseHeader(&bytes);
+    try testing.expectEqual(@as(u16, ET_REL), ehdr.e_type);
+    try testing.expectEqual(@as(u16, EM_X86_64), ehdr.e_machine);
+    try testing.expectEqual(@as(u32, EV_CURRENT), ehdr.e_version);
+    try testing.expectEqual(@as(u16, @sizeOf(Ehdr)), ehdr.e_ehsize);
+}
+
+test "parseHeader: table-driven rejection cases" {
+    const testing = std.testing;
+
+    const Case = struct {
+        name: []const u8,
+        patch: *const fn (*[@sizeOf(Ehdr)]u8) void,
+        expected: ParseError,
+    };
+
+    const cases = [_]Case{
+        .{
+            .name = "bad magic",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    b[EI_MAG1] = 'X';
+                }
+            }.f,
+            .expected = ParseError.BadElfMagic,
+        },
+        .{
+            .name = "32-bit class rejected",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    b[EI_CLASS] = ELFCLASS32;
+                }
+            }.f,
+            .expected = ParseError.UnsupportedClass,
+        },
+        .{
+            .name = "big-endian rejected",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    b[EI_DATA] = ELFDATA2MSB;
+                }
+            }.f,
+            .expected = ParseError.UnsupportedEndian,
+        },
+        .{
+            .name = "e_ident version != EV_CURRENT",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    b[EI_VERSION] = 0;
+                }
+            }.f,
+            .expected = ParseError.UnsupportedElfVersion,
+        },
+        .{
+            .name = "ET_EXEC rejected (only ET_REL supported)",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    std.mem.writeInt(u16, b[16..18], ET_EXEC, .little);
+                }
+            }.f,
+            .expected = ParseError.UnsupportedType,
+        },
+        .{
+            .name = "non-x86-64 machine rejected",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    std.mem.writeInt(u16, b[18..20], @as(u16, 3), .little); // EM_386
+                }
+            }.f,
+            .expected = ParseError.UnsupportedMachine,
+        },
+        .{
+            .name = "e_version != EV_CURRENT",
+            .patch = struct {
+                fn f(b: *[@sizeOf(Ehdr)]u8) void {
+                    std.mem.writeInt(u32, b[20..24], @as(u32, 0), .little);
+                }
+            }.f,
+            .expected = ParseError.UnsupportedElfVersion,
+        },
+    };
+
+    for (cases) |c| {
+        var bytes = makeValidEhdrBytes();
+        c.patch(&bytes);
+        const got = parseHeader(&bytes);
+        try testing.expectError(c.expected, got);
+    }
+}
+
+test "parseHeader: truncated input" {
+    const testing = std.testing;
+    const short = [_]u8{ 0x7f, 'E', 'L', 'F' };
+    try testing.expectError(ParseError.TruncatedInput, parseHeader(&short));
 }
