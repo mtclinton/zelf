@@ -266,6 +266,63 @@ pub fn apply(ctx: RelocContext, reloc: reader.Relocation) RelocationError!void {
     }
 }
 
+// -- Batch driver ----------------------------------------------------------
+
+/// Per-section target info used by `applyAll`. `bytes` is the mutable
+/// buffer that fixups will write into (for SHT_NOBITS this can be an
+/// empty slice — a relocation should never target a NOBITS section in
+/// a valid object, but we surface the mismatch via OutOfBounds rather
+/// than crashing). `addr` is the section's assigned virtual address.
+///
+/// `present = false` marks section indices that exist in the ELF file
+/// but have no place in the output layout (SHT_NULL, SHT_STRTAB, ...).
+/// A relocation that targets one is a malformed input.
+pub const SectionTarget = struct {
+    bytes: []u8 = &.{},
+    addr: u64 = 0,
+    present: bool = false,
+};
+
+/// Batch error set: the dispatcher's errors plus the two batch-only
+/// malformed-input conditions.
+pub const ApplyAllError = RelocationError || error{
+    /// `reloc.target_section` is outside `ctx_per_section` or points
+    /// at a section flagged `present = false`.
+    BadTargetSection,
+    /// `reloc.symbol_index` is outside `symbol_values`.
+    BadSymbolIndex,
+};
+
+/// Apply every relocation in `relocs` in order.
+///
+/// - `ctx_per_section[i]` describes section index `i`. The slice must be
+///   long enough to index any `reloc.target_section` encountered.
+/// - `symbol_values[i]` is the already-resolved runtime address of
+///   symbol index `i`. The linker driver is responsible for symbol
+///   resolution before calling this.
+///
+/// Returns on the first failed fixup; partial writes to earlier fixups
+/// are not rolled back (they share the input buffer).
+pub fn applyAll(
+    ctx_per_section: []const SectionTarget,
+    relocs: []const reader.Relocation,
+    symbol_values: []const u64,
+) ApplyAllError!void {
+    for (relocs) |r| {
+        if (r.target_section >= ctx_per_section.len) return ApplyAllError.BadTargetSection;
+        const target = ctx_per_section[r.target_section];
+        if (!target.present) return ApplyAllError.BadTargetSection;
+        if (r.symbol_index >= symbol_values.len) return ApplyAllError.BadSymbolIndex;
+
+        const ctx = RelocContext{
+            .section_bytes = target.bytes,
+            .section_addr = target.addr,
+            .symbol_value = symbol_values[r.symbol_index],
+        };
+        try apply(ctx, r);
+    }
+}
+
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
@@ -796,4 +853,149 @@ test "apply: R_X86_64_NONE is a no-op" {
     };
     try apply(ctx, reloc);
     for (buf) |b| try testing.expectEqual(@as(u8, 0xCC), b);
+}
+
+test "applyAll: mixed relocs produce the expected final byte pattern" {
+    const testing = std.testing;
+
+    // Synthesise a 32-byte .text section living at 0x401000.
+    //
+    // Fixups we will apply:
+    //   1. offset 0, R_X86_64_64, symbol=0 (0xdead_beef_cafe_babe), addend=+1
+    //   2. offset 8, R_X86_64_PC32, symbol=1 (0x401020), addend=-4
+    //   3. offset 12, R_X86_64_32, symbol=2 (0xff00), addend=16
+    //   4. offset 16, R_X86_64_PLT32, symbol=3 (0x4011f0), addend=-4
+    //   5. offset 20, R_X86_64_32S, symbol=4 (-32 in two's complement), addend=0
+    //   6. offset 24, R_X86_64_NONE: no-op, the 0xAA filler stays.
+
+    var text = [_]u8{0xAA} ** 32;
+    const symbols = [_]u64{
+        0xdead_beef_cafe_babe, // 0
+        0x401020, // 1
+        0x0000_ff00, // 2
+        0x0040_11f0, // 3
+        @bitCast(@as(i64, -32)), // 4 (as u64: 0xfff...e0)
+    };
+
+    // Section 0 is placeholder (SHN_UNDEF analogue). Section 1 = .text.
+    var ctx = [_]SectionTarget{
+        .{ .bytes = &.{}, .addr = 0, .present = false },
+        .{ .bytes = &text, .addr = 0x401000, .present = true },
+    };
+
+    const relocs = [_]reader.Relocation{
+        .{ .offset = 0, .symbol_index = 0, .type = reader.R_X86_64_64, .addend = 1, .target_section = 1 },
+        .{ .offset = 8, .symbol_index = 1, .type = reader.R_X86_64_PC32, .addend = -4, .target_section = 1 },
+        .{ .offset = 12, .symbol_index = 2, .type = reader.R_X86_64_32, .addend = 16, .target_section = 1 },
+        .{ .offset = 16, .symbol_index = 3, .type = reader.R_X86_64_PLT32, .addend = -4, .target_section = 1 },
+        .{ .offset = 20, .symbol_index = 4, .type = reader.R_X86_64_32S, .addend = 0, .target_section = 1 },
+        .{ .offset = 24, .symbol_index = 0, .type = reader.R_X86_64_NONE, .addend = 0, .target_section = 1 },
+    };
+
+    try applyAll(&ctx, &relocs, &symbols);
+
+    // 1) 64-bit: dead_beef_cafe_babe + 1 = dead_beef_cafe_babf
+    const w64 = std.mem.readInt(u64, text[0..8], .little);
+    try testing.expectEqual(@as(u64, 0xdead_beef_cafe_babf), w64);
+
+    // 2) PC32: disp = 0x401020 - 4 - (0x401000 + 8) = 0x14
+    const pc = std.mem.readInt(i32, text[8..12], .little);
+    try testing.expectEqual(@as(i32, 0x14), pc);
+
+    // 3) ABS32: 0xff00 + 16 = 0xff10
+    const a32 = std.mem.readInt(u32, text[12..16], .little);
+    try testing.expectEqual(@as(u32, 0xff10), a32);
+
+    // 4) PLT32: disp = 0x4011f0 - 4 - (0x401000 + 16) = 0x1dc
+    const plt = std.mem.readInt(i32, text[16..20], .little);
+    try testing.expectEqual(@as(i32, 0x1dc), plt);
+
+    // 5) ABS32S: -32 fits as i32.
+    const a32s = std.mem.readInt(i32, text[20..24], .little);
+    try testing.expectEqual(@as(i32, -32), a32s);
+
+    // 6) NONE: the four bytes 24..28 are still filler.
+    for (text[24..28]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
+    // And 28..32 was never touched.
+    for (text[28..32]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
+}
+
+test "applyAll: BadTargetSection on out-of-range or absent section" {
+    const testing = std.testing;
+
+    var text = [_]u8{0} ** 16;
+    var ctx = [_]SectionTarget{
+        .{ .bytes = &.{}, .addr = 0, .present = false },
+        .{ .bytes = &text, .addr = 0x400000, .present = true },
+    };
+    const symbols = [_]u64{0x1000};
+
+    // Target section index past end.
+    const out_of_range = [_]reader.Relocation{
+        .{ .offset = 0, .symbol_index = 0, .type = reader.R_X86_64_64, .addend = 0, .target_section = 5 },
+    };
+    try testing.expectError(
+        ApplyAllError.BadTargetSection,
+        applyAll(&ctx, &out_of_range, &symbols),
+    );
+
+    // Target section index that isn't present.
+    const absent = [_]reader.Relocation{
+        .{ .offset = 0, .symbol_index = 0, .type = reader.R_X86_64_64, .addend = 0, .target_section = 0 },
+    };
+    try testing.expectError(
+        ApplyAllError.BadTargetSection,
+        applyAll(&ctx, &absent, &symbols),
+    );
+}
+
+test "applyAll: BadSymbolIndex when reloc refers past the symbol table" {
+    const testing = std.testing;
+
+    var text = [_]u8{0} ** 16;
+    var ctx = [_]SectionTarget{
+        .{ .bytes = &text, .addr = 0x400000, .present = true },
+    };
+    const symbols = [_]u64{0x1000};
+
+    const relocs = [_]reader.Relocation{
+        .{ .offset = 0, .symbol_index = 42, .type = reader.R_X86_64_64, .addend = 0, .target_section = 0 },
+    };
+    try testing.expectError(
+        ApplyAllError.BadSymbolIndex,
+        applyAll(&ctx, &relocs, &symbols),
+    );
+}
+
+test "applyAll: empty inputs succeed" {
+    var ctx = [_]SectionTarget{};
+    const relocs = [_]reader.Relocation{};
+    const symbols = [_]u64{};
+    try applyAll(&ctx, &relocs, &symbols);
+}
+
+test "applyAll: stops at the first failing fixup (Overflow)" {
+    const testing = std.testing;
+
+    // First fixup writes OK, second triggers Overflow; buf should show
+    // the first write's bytes even though the call ultimately errors.
+    var text = [_]u8{0xAA} ** 16;
+    var ctx = [_]SectionTarget{
+        .{ .bytes = &text, .addr = 0, .present = true },
+    };
+    const symbols = [_]u64{ 0x1234_5678_9abc_def0, 0x1_0000_0000 };
+
+    const relocs = [_]reader.Relocation{
+        .{ .offset = 0, .symbol_index = 0, .type = reader.R_X86_64_64, .addend = 0, .target_section = 0 },
+        // ABS32 of 2^32 overflows.
+        .{ .offset = 8, .symbol_index = 1, .type = reader.R_X86_64_32, .addend = 0, .target_section = 0 },
+    };
+
+    try testing.expectError(RelocationError.Overflow, applyAll(&ctx, &relocs, &symbols));
+
+    // First fixup's bytes are present.
+    const w = std.mem.readInt(u64, text[0..8], .little);
+    try testing.expectEqual(@as(u64, 0x1234_5678_9abc_def0), w);
+    // Second fixup's bytes remained filler.
+    for (text[8..12]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
 }
