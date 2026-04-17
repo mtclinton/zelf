@@ -11,6 +11,7 @@
 //! not have to pre-align anything.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const reader = @import("../reader/reader.zig");
 
 // -- ELF64 executable constants --------------------------------------------
@@ -204,6 +205,167 @@ pub fn writePhdrs(out: anytype, segments: []const Segment) !void {
     }
 }
 
+// -- Layout computation ----------------------------------------------------
+
+/// Group the input `sections` into at most two `PT_LOAD` segments and
+/// return the resulting `Layout` with freshly-allocated segment buffers.
+///
+/// Grouping rules:
+///   * `SHF_ALLOC`-less sections are ignored.
+///   * `SHF_ALLOC | SHF_WRITE` sections go into the R+W segment
+///     (`.data`, `.bss`, …).
+///   * Every other allocatable section (`.text`, `.rodata`, …) goes into
+///     the R+X segment.
+///   * Within a segment, sections are laid out in the order given. Each
+///     section is placed at the next offset that satisfies its
+///     `sh_addralign`. `SHT_NOBITS` sections extend the segment's
+///     `mem_size` only; `file_size` is the end of the last non-NOBITS
+///     byte.
+///
+/// Segments are emitted on page-aligned file offsets (`PAGE_SIZE`
+/// bytes) so the kernel's `p_offset % p_align == p_vaddr % p_align`
+/// congruence holds trivially. The first segment starts at file offset
+/// `PAGE_SIZE`; ELF header + program headers live in the unmapped file
+/// prefix.
+///
+/// The caller owns the returned `segments` slice and each segment's
+/// `bytes` slice. Free them together with `freeLayout`.
+///
+/// `entry` is left as zero on the returned Layout; the driver is
+/// expected to resolve it from its symbol table and patch the field
+/// before calling `writeExecutable`.
+pub fn computeLayout(
+    allocator: Allocator,
+    sections: []const reader.Section,
+    base_vaddr: u64,
+) (WriterError || Allocator.Error)!Layout {
+    // Partition allocatable sections into R+X and R+W buckets while
+    // preserving input order.
+    var rx_indices = std.ArrayList(usize).init(allocator);
+    defer rx_indices.deinit();
+    var rw_indices = std.ArrayList(usize).init(allocator);
+    defer rw_indices.deinit();
+
+    for (sections, 0..) |s, i| {
+        if ((s.sh_flags & reader.SHF_ALLOC) == 0) continue;
+        if ((s.sh_flags & reader.SHF_WRITE) != 0) {
+            try rw_indices.append(i);
+        } else {
+            try rx_indices.append(i);
+        }
+    }
+
+    var built = std.ArrayList(Segment).init(allocator);
+    // If any later allocation fails we must free the already-built
+    // segment byte buffers.
+    errdefer {
+        for (built.items) |seg| allocator.free(@constCast(seg.bytes));
+        built.deinit();
+    }
+
+    var next_file_off: u64 = PAGE_SIZE;
+    var next_vaddr: u64 = base_vaddr + PAGE_SIZE;
+
+    if (rx_indices.items.len > 0) {
+        const seg = try buildSegment(
+            allocator,
+            sections,
+            rx_indices.items,
+            next_file_off,
+            next_vaddr,
+            PF_R | PF_X,
+        );
+        try built.append(seg);
+        next_file_off = std.mem.alignForward(u64, seg.file_off + seg.file_size, PAGE_SIZE);
+        next_vaddr = std.mem.alignForward(u64, seg.vaddr + seg.mem_size, PAGE_SIZE);
+    }
+
+    if (rw_indices.items.len > 0) {
+        const seg = try buildSegment(
+            allocator,
+            sections,
+            rw_indices.items,
+            next_file_off,
+            next_vaddr,
+            PF_R | PF_W,
+        );
+        try built.append(seg);
+    }
+
+    const segments = try built.toOwnedSlice();
+    return .{
+        .entry = 0,
+        .base_vaddr = base_vaddr,
+        .segments = segments,
+    };
+}
+
+/// Free the heap buffers owned by a `Layout` produced by
+/// `computeLayout`. Safe to call on a `Layout` with an empty
+/// `segments` slice.
+pub fn freeLayout(allocator: Allocator, layout: Layout) void {
+    for (layout.segments) |s| allocator.free(@constCast(s.bytes));
+    allocator.free(@constCast(layout.segments));
+}
+
+fn buildSegment(
+    allocator: Allocator,
+    sections: []const reader.Section,
+    indices: []const usize,
+    file_off: u64,
+    vaddr: u64,
+    flags: u32,
+) (WriterError || Allocator.Error)!Segment {
+    // First pass: compute offsets inside the segment for every
+    // contributing section, honouring sh_addralign.
+    var cursor: u64 = 0;
+    var last_file_end: u64 = 0;
+    var mem_end: u64 = 0;
+
+    // Remember the in-segment offset for each picked section so we can
+    // blit bytes in the second pass without recomputing.
+    const in_off = try allocator.alloc(u64, indices.len);
+    defer allocator.free(in_off);
+
+    for (indices, 0..) |idx, k| {
+        const sec = sections[idx];
+        const align_val: u64 = if (sec.sh_addralign == 0) 1 else sec.sh_addralign;
+        cursor = std.mem.alignForward(u64, cursor, align_val);
+        in_off[k] = cursor;
+        cursor += sec.sh_size;
+        mem_end = cursor;
+        if (sec.sh_type != reader.SHT_NOBITS) {
+            last_file_end = cursor;
+        }
+    }
+
+    const file_size = last_file_end;
+    const mem_size = mem_end;
+
+    // Allocate and zero the segment buffer, then blit non-NOBITS bytes.
+    const buf = try allocator.alloc(u8, @intCast(file_size));
+    @memset(buf, 0);
+    for (indices, 0..) |idx, k| {
+        const sec = sections[idx];
+        if (sec.sh_type == reader.SHT_NOBITS) continue;
+        if (sec.sh_size == 0) continue;
+        const off: usize = @intCast(in_off[k]);
+        const n: usize = @intCast(sec.sh_size);
+        // sec.bytes is permitted to be shorter (defensive) — clamp.
+        const src_n = @min(n, sec.bytes.len);
+        @memcpy(buf[off .. off + src_n], sec.bytes[0..src_n]);
+    }
+
+    return .{
+        .vaddr = vaddr,
+        .file_off = file_off,
+        .file_size = file_size,
+        .mem_size = mem_size,
+        .flags = flags,
+        .bytes = buf,
+    };
+}
+
 // -- Tests -----------------------------------------------------------------
 
 test "PT_* constants match ELF spec" {
@@ -356,6 +518,178 @@ test "writePhdrs: zero segments writes no bytes" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writePhdrs(fbs.writer(), &.{});
     try testing.expectEqual(@as(usize, 0), fbs.pos);
+}
+
+test "computeLayout groups four sections and honors alignment" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const text_bytes = [_]u8{ 0xC3, 0x90, 0x90, 0x90 };
+    const rodata_bytes = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const data_bytes = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+
+    const sections = [_]reader.Section{
+        // .text  SHF_ALLOC|SHF_EXECINSTR, 4 bytes, align 1
+        .{
+            .name = ".text",
+            .sh_type = reader.SHT_PROGBITS,
+            .sh_flags = reader.SHF_ALLOC | reader.SHF_EXECINSTR,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = text_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+            .bytes = &text_bytes,
+        },
+        // .rodata  SHF_ALLOC, 8 bytes, align 8
+        .{
+            .name = ".rodata",
+            .sh_type = reader.SHT_PROGBITS,
+            .sh_flags = reader.SHF_ALLOC,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = rodata_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 8,
+            .sh_entsize = 0,
+            .bytes = &rodata_bytes,
+        },
+        // .data  SHF_ALLOC|SHF_WRITE, 4 bytes, align 4
+        .{
+            .name = ".data",
+            .sh_type = reader.SHT_PROGBITS,
+            .sh_flags = reader.SHF_ALLOC | reader.SHF_WRITE,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = data_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 4,
+            .sh_entsize = 0,
+            .bytes = &data_bytes,
+        },
+        // .bss  SHF_ALLOC|SHF_WRITE, NOBITS, size 16, align 8
+        .{
+            .name = ".bss",
+            .sh_type = reader.SHT_NOBITS,
+            .sh_flags = reader.SHF_ALLOC | reader.SHF_WRITE,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = 16,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 8,
+            .sh_entsize = 0,
+            .bytes = &.{},
+        },
+    };
+
+    const layout = try computeLayout(allocator, &sections, DEFAULT_BASE_VADDR);
+    defer freeLayout(allocator, layout);
+
+    try testing.expectEqual(@as(usize, 2), layout.segments.len);
+    try testing.expectEqual(@as(u64, DEFAULT_BASE_VADDR), layout.base_vaddr);
+    try testing.expectEqual(@as(u64, 0), layout.entry);
+
+    // Segment 0: R+X (.text at off 0, pad to 8, .rodata at off 8).
+    const rx = layout.segments[0];
+    try testing.expectEqual(PF_R | PF_X, rx.flags);
+    try testing.expectEqual(@as(u64, PAGE_SIZE), rx.file_off);
+    try testing.expectEqual(@as(u64, DEFAULT_BASE_VADDR + PAGE_SIZE), rx.vaddr);
+    try testing.expectEqual(@as(u64, 16), rx.file_size);
+    try testing.expectEqual(@as(u64, 16), rx.mem_size);
+    try testing.expectEqualSlices(u8, &text_bytes, rx.bytes[0..4]);
+    // Padding bytes [4..8) are zero.
+    try testing.expect(std.mem.allEqual(u8, rx.bytes[4..8], 0));
+    try testing.expectEqualSlices(u8, &rodata_bytes, rx.bytes[8..16]);
+
+    // Segment 1: R+W (.data at off 0, pad to 8, .bss extends mem_size
+    // by 16 -> mem_size 24, file_size 4).
+    const rw = layout.segments[1];
+    try testing.expectEqual(PF_R | PF_W, rw.flags);
+    try testing.expectEqual(@as(u64, 2 * PAGE_SIZE), rw.file_off);
+    try testing.expectEqual(@as(u64, DEFAULT_BASE_VADDR + 2 * PAGE_SIZE), rw.vaddr);
+    try testing.expectEqual(@as(u64, 4), rw.file_size);
+    try testing.expectEqual(@as(u64, 24), rw.mem_size);
+    try testing.expectEqualSlices(u8, &data_bytes, rw.bytes[0..4]);
+
+    // Kernel congruence: p_offset % p_align == p_vaddr % p_align.
+    try testing.expectEqual(rx.file_off % PAGE_SIZE, rx.vaddr % PAGE_SIZE);
+    try testing.expectEqual(rw.file_off % PAGE_SIZE, rw.vaddr % PAGE_SIZE);
+}
+
+test "computeLayout: only RX when no SHF_WRITE sections" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const text_bytes = [_]u8{0xC3};
+    const sections = [_]reader.Section{
+        .{
+            .name = ".text",
+            .sh_type = reader.SHT_PROGBITS,
+            .sh_flags = reader.SHF_ALLOC | reader.SHF_EXECINSTR,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = text_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+            .bytes = &text_bytes,
+        },
+    };
+
+    const layout = try computeLayout(allocator, &sections, DEFAULT_BASE_VADDR);
+    defer freeLayout(allocator, layout);
+
+    try testing.expectEqual(@as(usize, 1), layout.segments.len);
+    try testing.expectEqual(PF_R | PF_X, layout.segments[0].flags);
+}
+
+test "computeLayout skips non-SHF_ALLOC sections" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const strtab_bytes = [_]u8{ 0, 'x', 0 };
+    const text_bytes = [_]u8{0xC3};
+    const sections = [_]reader.Section{
+        // .symtab-ish: no ALLOC, must be ignored.
+        .{
+            .name = ".symtab",
+            .sh_type = reader.SHT_SYMTAB,
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = strtab_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+            .bytes = &strtab_bytes,
+        },
+        .{
+            .name = ".text",
+            .sh_type = reader.SHT_PROGBITS,
+            .sh_flags = reader.SHF_ALLOC | reader.SHF_EXECINSTR,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = text_bytes.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+            .bytes = &text_bytes,
+        },
+    };
+
+    const layout = try computeLayout(allocator, &sections, DEFAULT_BASE_VADDR);
+    defer freeLayout(allocator, layout);
+
+    try testing.expectEqual(@as(usize, 1), layout.segments.len);
+    try testing.expectEqual(@as(u64, 1), layout.segments[0].file_size);
 }
 
 test "Layout.init wires fields" {
