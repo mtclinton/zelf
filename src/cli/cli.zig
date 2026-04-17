@@ -454,8 +454,15 @@ pub fn link(allocator: Allocator, args: Args) LinkPipelineError!u8 {
 
     if (args.verbose) {
         std.debug.print(
-            "link: globals={d} relocs={d} output={s} entry={s}=0x{x}\n",
-            .{ globals.count(), total_relocs, args.output, args.entry, layout.entry },
+            "link: symbols={d} globals={d} relocs={d} output={s} entry={s}=0x{x}\n",
+            .{
+                total_symbols,
+                globals.count(),
+                total_relocs,
+                args.output,
+                args.entry,
+                layout.entry,
+            },
         );
     }
 
@@ -1027,6 +1034,63 @@ test "link: EntryNotFound when the entry symbol is absent" {
     };
 
     try testing.expectError(LinkError.EntryNotFound, link(allocator, args));
+}
+
+test "parse: --verbose / -v toggles Args.verbose" {
+    const testing = std.testing;
+    {
+        const argv = [_][]const u8{ "p", "--verbose", "a.o" };
+        var args = try parse(testing.allocator, &argv);
+        defer args.deinit(testing.allocator);
+        try testing.expect(args.verbose);
+    }
+    {
+        const argv = [_][]const u8{ "p", "-v", "a.o" };
+        var args = try parse(testing.allocator, &argv);
+        defer args.deinit(testing.allocator);
+        try testing.expect(args.verbose);
+    }
+    {
+        const argv = [_][]const u8{ "p", "a.o" };
+        var args = try parse(testing.allocator, &argv);
+        defer args.deinit(testing.allocator);
+        try testing.expect(!args.verbose);
+    }
+}
+
+test "link: verbose flag runs the verbose logging path without asserting stderr" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const obj_bytes = try buildMinimalObject(allocator, .{
+        .text = &link_text_exit0,
+        .sym_name = "_start",
+    });
+    defer allocator.free(obj_bytes);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = obj_bytes });
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const obj_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
+    defer allocator.free(obj_path);
+    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "out.elf" });
+    defer allocator.free(out_path);
+
+    var inputs = [_][]const u8{obj_path};
+    const args = Args{
+        .inputs = &inputs,
+        .output = out_path,
+        .entry = "_start",
+        .verbose = true,
+    };
+
+    // We only assert the pipeline still returns 0; stderr content is
+    // explicitly not part of the contract.
+    const rc = try link(allocator, args);
+    try testing.expectEqual(@as(u8, 0), rc);
 }
 
 test "run: --help returns 0 without touching the link pipeline" {
