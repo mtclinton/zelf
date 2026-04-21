@@ -6,6 +6,12 @@ A small static ELF linker for Linux x86-64, written in Zig.
 
 It was built as a weekend project to demystify what `ld` does between your object files and `/proc/self/exe`. The scope is deliberately narrow: enough to link small hand-written programs end-to-end, not a drop-in replacement for `ld.bfd`.
 
+## Requirements
+
+- Zig 0.16 or newer
+- Linux x86-64 (for actually running the binaries you link; building works on any host)
+- `gcc` or `clang` if you want to compile test inputs to `.o` files
+
 ## Quick start
 
 ```sh
