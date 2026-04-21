@@ -6,11 +6,23 @@
 //! `main.zig` and returns a process exit code.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 const reader = @import("../reader/reader.zig");
 const relocations = @import("../relocations/relocations.zig");
 const writer = @import("../writer/writer.zig");
+
+/// In Zig 0.16, most filesystem calls require an `Io` instance. Tests
+/// share the one the test runner pre-initializes; non-test builds use
+/// the stdlib's global single-threaded Io, which performs real syscalls
+/// without spawning worker threads.
+fn defaultIo() std.Io {
+    return if (builtin.is_test)
+        std.testing.io
+    else
+        std.Io.Threaded.global_single_threaded.io();
+}
 
 // -- Args ------------------------------------------------------------------
 
@@ -60,8 +72,8 @@ pub const ArgsError = error{
 /// should check `args.inputs.len` themselves (or use `link`, which
 /// enforces it).
 pub fn parse(allocator: Allocator, argv: []const []const u8) ArgsError!Args {
-    var inputs = std.ArrayList([]const u8).init(allocator);
-    errdefer inputs.deinit();
+    var inputs: std.ArrayList([]const u8) = .empty;
+    errdefer inputs.deinit(allocator);
 
     var output: []const u8 = "a.out";
     var entry: []const u8 = "_start";
@@ -111,11 +123,11 @@ pub fn parse(allocator: Allocator, argv: []const []const u8) ArgsError!Args {
             // Unknown flag.
             return ArgsError.UnknownFlag;
         }
-        try inputs.append(a);
+        try inputs.append(allocator, a);
     }
 
     return .{
-        .inputs = try inputs.toOwnedSlice(),
+        .inputs = try inputs.toOwnedSlice(allocator),
         .output = output,
         .entry = entry,
         .verbose = verbose,
@@ -158,7 +170,7 @@ pub const DiscoverError = error{
     EmptyInput,
     NotRegularFile,
     InputTooLarge,
-} || std.fs.File.OpenError || std.fs.File.StatError || std.fs.File.ReadError || Allocator.Error;
+} || std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.ReadPositionalError || Allocator.Error;
 
 /// Maximum object-file size we'll load into memory. 256 MiB is well
 /// beyond anything a realistic static-link test case needs and keeps
@@ -183,11 +195,12 @@ pub fn discoverInputs(allocator: Allocator, args: Args) DiscoverError![]InputFil
         allocator.free(out);
     }
 
+    const io = defaultIo();
     for (args.inputs, 0..) |path, i| {
-        var file = try std.fs.cwd().openFile(path, .{});
-        defer file.close();
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
 
-        const stat = try file.stat();
+        const stat = try file.stat(io);
         if (stat.kind != .file) return DiscoverError.NotRegularFile;
         if (stat.size == 0) return DiscoverError.EmptyInput;
         if (stat.size > MAX_INPUT_SIZE) return DiscoverError.InputTooLarge;
@@ -195,7 +208,7 @@ pub fn discoverInputs(allocator: Allocator, args: Args) DiscoverError![]InputFil
         const size: usize = @intCast(stat.size);
         const buf = try allocator.alloc(u8, size);
         errdefer allocator.free(buf);
-        const n = try file.readAll(buf);
+        const n = try file.readPositionalAll(io, buf, 0);
         if (n != size) return DiscoverError.EmptyInput;
 
         out[i] = .{ .path = path, .bytes = buf };
@@ -237,9 +250,9 @@ pub const LinkPipelineError =
     reader.ParseError ||
     relocations.ApplyAllError ||
     writer.WriterError ||
-    std.fs.File.OpenError ||
-    std.fs.File.WriteError ||
-    std.posix.RealPathError ||
+    std.Io.File.OpenError ||
+    std.Io.File.Writer.Error ||
+    std.Io.File.RealPathError ||
     Allocator.Error;
 
 /// Internal: one resolved global symbol.
@@ -306,15 +319,15 @@ pub fn link(allocator: Allocator, args: Args) LinkPipelineError!u8 {
     defer allocator.free(sec_map);
     for (sec_map) |*x| x.* = -1;
 
-    var merged = std.ArrayList(reader.Section).init(allocator);
-    defer merged.deinit();
+    var merged: std.ArrayList(reader.Section) = .empty;
+    defer merged.deinit(allocator);
 
     for (objects, 0..) |obj, o| {
         const base = sec_map_offsets[o];
         for (obj.sections, 0..) |s, i| {
             if ((s.sh_flags & reader.SHF_ALLOC) == 0) continue;
             const merged_idx = merged.items.len;
-            try merged.append(s);
+            try merged.append(allocator, s);
             sec_map[base + i] = @intCast(merged_idx);
         }
     }
@@ -576,10 +589,10 @@ test "discoverInputs: reads two temp files and returns their bytes" {
 
     const a_bytes = "hello";
     const b_bytes = "world!!";
-    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = a_bytes });
-    try tmp.dir.writeFile(.{ .sub_path = "b.o", .data = b_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.o", .data = a_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.o", .data = b_bytes });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const p_a = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
     defer allocator.free(p_a);
@@ -609,9 +622,9 @@ test "discoverInputs: EmptyInput when a file is zero-sized" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "empty.o", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty.o", .data = "" });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const p = try std.fs.path.join(allocator, &.{ dir_path, "empty.o" });
     defer allocator.free(p);
@@ -627,7 +640,7 @@ test "discoverInputs: error on missing file" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const p = try std.fs.path.join(allocator, &.{ dir_path, "does-not-exist.o" });
     defer allocator.free(p);
@@ -635,7 +648,7 @@ test "discoverInputs: error on missing file" {
     var inputs = [_][]const u8{p};
     const args = Args{ .inputs = &inputs };
     const r = discoverInputs(allocator, args);
-    try testing.expectError(std.fs.File.OpenError.FileNotFound, r);
+    try testing.expectError(std.Io.File.OpenError.FileNotFound, r);
 }
 
 test "discoverInputs: NotRegularFile when path is a directory" {
@@ -644,9 +657,9 @@ test "discoverInputs: NotRegularFile when path is a directory" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makeDir("sub");
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const p = try std.fs.path.join(allocator, &.{ dir_path, "sub" });
     defer allocator.free(p);
@@ -662,7 +675,7 @@ test "discoverInputs: NotRegularFile when path is a directory" {
         return error.TestExpectedError;
     } else |err| {
         try testing.expect(err == DiscoverError.NotRegularFile or
-            err == std.fs.File.OpenError.IsDir);
+            err == std.Io.File.OpenError.IsDir);
     }
 }
 
@@ -763,30 +776,30 @@ fn buildMinimalObject(
 
     // ---- .shstrtab content ----
     // Build dynamically so we can include ".rela.text" only when needed.
-    var shstr = std.ArrayList(u8).init(allocator);
-    defer shstr.deinit();
-    try shstr.append(0); // index 0 = ""
+    var shstr: std.ArrayList(u8) = .empty;
+    defer shstr.deinit(allocator);
+    try shstr.append(allocator, 0); // index 0 = ""
     const o_text: u32 = @intCast(shstr.items.len);
-    try shstr.appendSlice(".text\x00");
+    try shstr.appendSlice(allocator, ".text\x00");
     const o_symtab: u32 = @intCast(shstr.items.len);
-    try shstr.appendSlice(".symtab\x00");
+    try shstr.appendSlice(allocator, ".symtab\x00");
     const o_strtab: u32 = @intCast(shstr.items.len);
-    try shstr.appendSlice(".strtab\x00");
+    try shstr.appendSlice(allocator, ".strtab\x00");
     const o_shstrtab: u32 = @intCast(shstr.items.len);
-    try shstr.appendSlice(".shstrtab\x00");
+    try shstr.appendSlice(allocator, ".shstrtab\x00");
     var o_rela_text: u32 = 0;
     if (has_rela) {
         o_rela_text = @intCast(shstr.items.len);
-        try shstr.appendSlice(".rela.text\x00");
+        try shstr.appendSlice(allocator, ".rela.text\x00");
     }
 
     // ---- .strtab (symbol names) ----
-    var strtab = std.ArrayList(u8).init(allocator);
-    defer strtab.deinit();
-    try strtab.append(0);
+    var strtab: std.ArrayList(u8) = .empty;
+    defer strtab.deinit(allocator);
+    try strtab.append(allocator, 0);
     const sym_name_off: u32 = @intCast(strtab.items.len);
-    try strtab.appendSlice(opts.sym_name);
-    try strtab.append(0);
+    try strtab.appendSlice(allocator, opts.sym_name);
+    try strtab.append(allocator, 0);
 
     // ---- Symbols ----
     var syms = [_]r.Sym{
@@ -952,9 +965,9 @@ test "link: happy path writes ET_EXEC ELF with entry in R+X segment" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = obj_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.o", .data = obj_bytes });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const obj_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
     defer allocator.free(obj_path);
@@ -972,7 +985,7 @@ test "link: happy path writes ET_EXEC ELF with entry in R+X segment" {
     try testing.expectEqual(@as(u8, 0), rc);
 
     // Read back the produced executable and validate its shape.
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, out_path, allocator, .limited(1 << 20));
     defer allocator.free(bytes);
 
     try testing.expect(bytes.len >= @sizeOf(reader.Ehdr));
@@ -1017,9 +1030,9 @@ test "link: EntryNotFound when the entry symbol is absent" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = obj_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.o", .data = obj_bytes });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const obj_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
     defer allocator.free(obj_path);
@@ -1070,9 +1083,9 @@ test "link: verbose flag runs the verbose logging path without asserting stderr"
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = obj_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.o", .data = obj_bytes });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const obj_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
     defer allocator.free(obj_path);
@@ -1133,9 +1146,9 @@ test "link: end-to-end fixture with a PC32 relocation applied in place" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = obj_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.o", .data = obj_bytes });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const obj_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
     defer allocator.free(obj_path);
@@ -1152,7 +1165,7 @@ test "link: end-to-end fixture with a PC32 relocation applied in place" {
     const rc = try link(allocator, args);
     try testing.expectEqual(@as(u8, 0), rc);
 
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, out_path, allocator, .limited(1 << 20));
     defer allocator.free(bytes);
 
     // ELF magic.
@@ -1196,10 +1209,10 @@ test "link: DuplicateSymbol when two objects define a strong _start" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a.o", .data = a_bytes });
-    try tmp.dir.writeFile(.{ .sub_path = "b.o", .data = b_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.o", .data = a_bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.o", .data = b_bytes });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const a_path = try std.fs.path.join(allocator, &.{ dir_path, "a.o" });
     defer allocator.free(a_path);
