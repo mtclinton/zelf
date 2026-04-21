@@ -436,8 +436,17 @@ pub fn link(allocator: Allocator, args: Args) LinkPipelineError!u8 {
                 symbol_values[si] = 0;
                 continue;
             }
-            const g = globals.get(sym.name) orelse
+            const g = globals.get(sym.name) orelse {
+                // Surface the offending name to stderr before
+                // returning the structured error. Otherwise the
+                // operator just sees `zelf: UnresolvedSymbol` with
+                // no hint as to which symbol. Common culprits when
+                // linking clang-compiled objects without compatible
+                // flags include `__stack_chk_fail`, `memcpy`, and
+                // `__ubsan_handle_*`.
+                std.debug.print("zelf: unresolved symbol: {s}\n", .{sym.name});
                 return LinkError.UnresolvedSymbol;
+            };
             symbol_values[si] = g.value;
         }
 
@@ -446,9 +455,21 @@ pub fn link(allocator: Allocator, args: Args) LinkPipelineError!u8 {
         defer allocator.free(targets);
         for (targets) |*t| t.* = .{};
 
-        for (obj.sections, 0..) |_, li| {
+        for (obj.sections, 0..) |sec, li| {
             const merged_i = sec_map[base + li];
-            if (merged_i < 0) continue;
+            if (merged_i < 0) {
+                // Section exists in the input but was intentionally
+                // dropped from the output layout because it isn't
+                // allocatable (`.debug_*`, `.comment`, `.note.*`,
+                // etc.). Mark the slot as ignored so any `.rela.*`
+                // relocations targeting it are silently skipped
+                // rather than erroring out. Real linkers behave the
+                // same way when stripping debug info.
+                if ((sec.sh_flags & reader.SHF_ALLOC) == 0) {
+                    targets[li] = .{ .ignored = true };
+                }
+                continue;
+            }
             const mi: usize = @intCast(merged_i);
             const bytes = layout.sectionBytes(mi) orelse continue;
             const vaddr = layout.sectionVaddr(mi) orelse continue;

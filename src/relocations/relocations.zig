@@ -274,13 +274,27 @@ pub fn apply(ctx: RelocContext, reloc: reader.Relocation) RelocationError!void {
 /// a valid object, but we surface the mismatch via OutOfBounds rather
 /// than crashing). `addr` is the section's assigned virtual address.
 ///
-/// `present = false` marks section indices that exist in the ELF file
-/// but have no place in the output layout (SHT_NULL, SHT_STRTAB, ...).
-/// A relocation that targets one is a malformed input.
+/// Three states:
+///
+///   `present = true, ignored = false` — section is laid out in the
+///       output; fixups apply to `bytes` at virtual address `addr`.
+///
+///   `present = false, ignored = true` — section exists in the input
+///       but was intentionally dropped from the output (typically a
+///       non-`SHF_ALLOC` section like `.debug_info`, `.comment`, a
+///       `.rela.*` target that the linker strips). Relocations that
+///       target it are silently skipped, matching the behaviour of a
+///       real linker that drops debug info.
+///
+///   `present = false, ignored = false` — a section slot that does
+///       not correspond to any real section (SHN_UNDEF, SHT_NULL,
+///       SHT_STRTAB, ...). A relocation that targets one is a
+///       malformed input and surfaces as `BadTargetSection`.
 pub const SectionTarget = struct {
     bytes: []u8 = &.{},
     addr: u64 = 0,
     present: bool = false,
+    ignored: bool = false,
 };
 
 /// Batch error set: the dispatcher's errors plus the two batch-only
@@ -311,6 +325,11 @@ pub fn applyAll(
     for (relocs) |r| {
         if (r.target_section >= ctx_per_section.len) return ApplyAllError.BadTargetSection;
         const target = ctx_per_section[r.target_section];
+        // Section deliberately dropped from the output (e.g. stripped
+        // debug info): skip relocations that target it. The fixup has
+        // nowhere to land and the bytes it would patch don't exist in
+        // the executable.
+        if (target.ignored) continue;
         if (!target.present) return ApplyAllError.BadTargetSection;
         if (r.symbol_index >= symbol_values.len) return ApplyAllError.BadSymbolIndex;
 
@@ -998,6 +1017,40 @@ test "applyAll: stops at the first failing fixup (Overflow)" {
     try testing.expectEqual(@as(u64, 0x1234_5678_9abc_def0), w);
     // Second fixup's bytes remained filler.
     for (text[8..12]) |b| try testing.expectEqual(@as(u8, 0xAA), b);
+}
+
+test "applyAll: ignored sections silently skip their relocations" {
+    const testing = std.testing;
+
+    // .text (section 1) gets one fixup that we expect to land. .debug_info
+    // (section 2) is marked ignored — its `.rela.debug_info` relocation
+    // must be silently skipped instead of erroring out.
+    var text = [_]u8{0xAA} ** 16;
+
+    var ctx = [_]SectionTarget{
+        .{},                                                                 // 0: SHN_UNDEF
+        .{ .bytes = &text, .addr = 0x401000, .present = true },              // 1: .text
+        .{ .ignored = true },                                                // 2: .debug_info (dropped)
+    };
+
+    const symbols = [_]u64{ 0x401040, 0x0 };
+
+    const relocs = [_]reader.Relocation{
+        // PC32 in .text — should land.
+        .{ .offset = 1, .symbol_index = 0, .type = reader.R_X86_64_PC32, .addend = -4, .target_section = 1 },
+        // ABS64 targeting .debug_info — must be skipped, not error.
+        .{ .offset = 0, .symbol_index = 1, .type = reader.R_X86_64_64, .addend = 0, .target_section = 2 },
+        // A second valid fixup after the skip, to confirm the loop
+        // continues past an ignored target rather than aborting.
+        .{ .offset = 8, .symbol_index = 0, .type = reader.R_X86_64_PC32, .addend = -4, .target_section = 1 },
+    };
+
+    try applyAll(&ctx, &relocs, &symbols);
+
+    // First PC32 wrote: disp = 0x401040 - 4 - (0x401000 + 1) = 0x3b
+    try testing.expectEqual(@as(i32, 0x3b), std.mem.readInt(i32, text[1..5], .little));
+    // Second PC32 wrote: disp = 0x401040 - 4 - (0x401000 + 8) = 0x34
+    try testing.expectEqual(@as(i32, 0x34), std.mem.readInt(i32, text[8..12], .little));
 }
 
 test "applyAll: routes fixups to distinct target sections by index" {
