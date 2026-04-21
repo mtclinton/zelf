@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - name: Build
+        run: zig build
+
+      - name: Run tests
+        run: zig build test
+
+      - name: End-to-end smoke
+        run: |
+          cat > /tmp/hello.c <<'EOF'
+          void _exit(long code) {
+              asm volatile ("syscall" : : "a"(60), "D"(code));
+              __builtin_unreachable();
+          }
+          void _start(void) { _exit(0); }
+          EOF
+          gcc -c -fno-PIC -ffreestanding -nostdlib /tmp/hello.c -o /tmp/hello.o
+          ./zig-out/bin/zelf /tmp/hello.o -o /tmp/hello --verbose
+          /tmp/hello

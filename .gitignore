@@ -1,4 +1,6 @@
 zig-cache/
 .zig-cache/
 zig-out/
+*.o
+*.obj
 .DS_Store

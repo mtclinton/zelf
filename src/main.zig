@@ -5,14 +5,6 @@ pub const relocations = @import("relocations/relocations.zig");
 pub const writer = @import("writer/writer.zig");
 pub const cli = @import("cli/cli.zig");
 
-pub fn scaffold() u32 {
-    return 42;
-}
-
-test "scaffold" {
-    try std.testing.expectEqual(@as(u32, 42), scaffold());
-}
-
 /// Process entry point. Collects argv, hands it to `cli.run`, and
 /// translates the returned exit code into `std.process.exit`.
 ///
@@ -28,7 +20,7 @@ pub fn main() !void {
     defer std.process.argsFree(allocator, argv);
 
     const code = cli.run(allocator, argv) catch |err| {
-        std.debug.print("zig-elf-linker: {s}\n", .{@errorName(err)});
+        std.debug.print("zelf: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
     std.process.exit(code);
