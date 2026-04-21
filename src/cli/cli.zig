@@ -252,7 +252,9 @@ pub const LinkPipelineError =
     writer.WriterError ||
     std.Io.File.OpenError ||
     std.Io.File.Writer.Error ||
+    std.Io.File.SyncError ||
     std.Io.File.RealPathError ||
+    std.Io.Writer.Error ||
     Allocator.Error;
 
 /// Internal: one resolved global symbol.

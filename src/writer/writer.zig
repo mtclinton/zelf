@@ -11,8 +11,17 @@
 //! not have to pre-align anything.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const reader = @import("../reader/reader.zig");
+
+/// See cli.defaultIo — same rationale applies here.
+fn defaultIo() std.Io {
+    return if (builtin.is_test)
+        std.testing.io
+    else
+        std.Io.Threaded.global_single_threaded.io();
+}
 
 // -- ELF64 executable constants --------------------------------------------
 
@@ -323,26 +332,26 @@ pub fn computeLayout(
 
     // Partition allocatable sections into R+X and R+W buckets while
     // preserving input order.
-    var rx_indices = std.ArrayList(usize).init(allocator);
-    defer rx_indices.deinit();
-    var rw_indices = std.ArrayList(usize).init(allocator);
-    defer rw_indices.deinit();
+    var rx_indices: std.ArrayList(usize) = .empty;
+    defer rx_indices.deinit(allocator);
+    var rw_indices: std.ArrayList(usize) = .empty;
+    defer rw_indices.deinit(allocator);
 
     for (sections, 0..) |s, i| {
         if ((s.sh_flags & reader.SHF_ALLOC) == 0) continue;
         if ((s.sh_flags & reader.SHF_WRITE) != 0) {
-            try rw_indices.append(i);
+            try rw_indices.append(allocator, i);
         } else {
-            try rx_indices.append(i);
+            try rx_indices.append(allocator, i);
         }
     }
 
-    var built = std.ArrayList(Segment).init(allocator);
+    var built: std.ArrayList(Segment) = .empty;
     // If any later allocation fails we must free the already-built
     // segment byte buffers.
     errdefer {
         for (built.items) |seg| allocator.free(seg.bytes);
-        built.deinit();
+        built.deinit(allocator);
     }
 
     var next_file_off: u64 = PAGE_SIZE;
@@ -360,7 +369,7 @@ pub fn computeLayout(
             seg_index,
             placements,
         );
-        try built.append(seg);
+        try built.append(allocator, seg);
         next_file_off = std.mem.alignForward(u64, seg.file_off + seg.file_size, PAGE_SIZE);
         next_vaddr = std.mem.alignForward(u64, seg.vaddr + seg.mem_size, PAGE_SIZE);
     }
@@ -377,10 +386,10 @@ pub fn computeLayout(
             seg_index,
             placements,
         );
-        try built.append(seg);
+        try built.append(allocator, seg);
     }
 
-    const segments = try built.toOwnedSlice();
+    const segments = try built.toOwnedSlice(allocator);
     return .{
         .entry = 0,
         .base_vaddr = base_vaddr,
@@ -510,13 +519,18 @@ pub fn writeExecutable(
         if (s.mem_size < s.file_size) return WriterError.InvalidLayout;
     }
 
-    const dir = std.fs.cwd();
+    const io = defaultIo();
+    const dir = std.Io.Dir.cwd();
     // 0o755: rwxr-xr-x, the conventional mode for an executable.
-    var file = try dir.createFile(out_path, .{ .mode = 0o755, .truncate = true });
-    defer file.close();
+    var file = try dir.createFile(io, out_path, .{
+        .truncate = true,
+        .permissions = .fromMode(0o755),
+    });
+    defer file.close(io);
 
-    var bw = std.io.bufferedWriter(file.writer());
-    const w = bw.writer();
+    var write_buf: [4096]u8 = undefined;
+    var fw = file.writer(io, &write_buf);
+    const w = &fw.interface;
 
     try writeEhdr(w, layout.entry, ehdr_size, phnum);
     try writePhdrs(w, layout.segments);
@@ -532,8 +546,8 @@ pub fn writeExecutable(
         cursor = s.file_off + s.file_size;
     }
 
-    try bw.flush();
-    try file.sync();
+    try w.flush();
+    try file.sync(io);
 }
 
 fn writeZeros(w: anytype, count: u64) !void {
@@ -588,9 +602,9 @@ test "Phdr size is 56 bytes" {
 test "writeEhdr emits a valid 64-byte ELF64 executable header" {
     const testing = std.testing;
     var buf: [@sizeOf(reader.Ehdr)]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try writeEhdr(fbs.writer(), 0x401000, 64, 2);
-    try testing.expectEqual(@as(usize, @sizeOf(reader.Ehdr)), fbs.pos);
+    var fbs = std.Io.Writer.fixed(&buf);
+    try writeEhdr(&fbs, 0x401000, 64, 2);
+    try testing.expectEqual(@as(usize, @sizeOf(reader.Ehdr)), fbs.end);
 
     // e_ident magic and class/data/version.
     try testing.expectEqual(@as(u8, 0x7f), buf[reader.EI_MAG0]);
@@ -626,8 +640,8 @@ test "writeEhdr output survives reader.parseHeader rejection for ET_EXEC" {
     // the identification bytes are well-formed.
     const testing = std.testing;
     var buf: [@sizeOf(reader.Ehdr)]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try writeEhdr(fbs.writer(), 0, 0, 0);
+    var fbs = std.Io.Writer.fixed(&buf);
+    try writeEhdr(&fbs, 0, 0, 0);
     try testing.expectError(reader.ParseError.UnsupportedType, reader.parseHeader(&buf));
 }
 
@@ -656,9 +670,9 @@ test "writePhdrs emits two PT_LOAD entries with expected byte pattern" {
     };
 
     var buf: [2 * @sizeOf(Phdr)]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try writePhdrs(fbs.writer(), &segs);
-    try testing.expectEqual(@as(usize, 2 * @sizeOf(Phdr)), fbs.pos);
+    var fbs = std.Io.Writer.fixed(&buf);
+    try writePhdrs(&fbs, &segs);
+    try testing.expectEqual(@as(usize, 2 * @sizeOf(Phdr)), fbs.end);
 
     // Hand-assemble the expected byte pattern field-by-field.
     var expected: [2 * @sizeOf(Phdr)]u8 = undefined;
@@ -695,9 +709,9 @@ test "writePhdrs emits two PT_LOAD entries with expected byte pattern" {
 test "writePhdrs: zero segments writes no bytes" {
     const testing = std.testing;
     var buf: [1]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try writePhdrs(fbs.writer(), &.{});
-    try testing.expectEqual(@as(usize, 0), fbs.pos);
+    var fbs = std.Io.Writer.fixed(&buf);
+    try writePhdrs(&fbs, &.{});
+    try testing.expectEqual(@as(usize, 0), fbs.end);
 }
 
 test "computeLayout groups four sections and honors alignment" {
@@ -895,7 +909,7 @@ test "writeExecutable: round-trip file has ELF magic and a PT_LOAD" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(path);
     const out_path = try std.fs.path.join(allocator, &.{ path, "test.elf" });
     defer allocator.free(out_path);
@@ -903,7 +917,7 @@ test "writeExecutable: round-trip file has ELF magic and a PT_LOAD" {
     try writeExecutable(allocator, out_path, layout);
 
     // Read the whole file back.
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, out_path, allocator, .limited(1 << 20));
     defer allocator.free(bytes);
 
     // ELF magic on disk.
@@ -960,7 +974,7 @@ test "writeExecutable: InvalidLayout when segment overlaps headers" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(path);
     const out_path = try std.fs.path.join(allocator, &.{ path, "bad.elf" });
     defer allocator.free(out_path);
@@ -1007,14 +1021,14 @@ test "writeExecutable smoke: linkable layout with ret byte round-trips" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const out_path = try std.fs.path.join(allocator, &.{ dir_path, "smoke.elf" });
     defer allocator.free(out_path);
 
     try writeExecutable(allocator, out_path, layout);
 
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, out_path, 1 << 20);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, out_path, allocator, .limited(1 << 20));
     defer allocator.free(bytes);
 
     // The last byte of the written text must be our `ret` (0xC3).
@@ -1024,7 +1038,6 @@ test "writeExecutable smoke: linkable layout with ret byte round-trips" {
 }
 
 test "writeExecutable smoke: spawned static ELF exits 0 (linux x86-64 only)" {
-    const builtin = @import("builtin");
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
 
@@ -1049,7 +1062,7 @@ test "writeExecutable smoke: spawned static ELF exits 0 (linux x86-64 only)" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const out_path = try std.fs.path.join(allocator, &.{ dir_path, "smoke_exe" });
     defer allocator.free(out_path);
