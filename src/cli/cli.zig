@@ -1,4 +1,4 @@
-//! CLI front-end for zig-elf-linker.
+//! CLI front-end for zelf.
 //!
 //! Parses argv into an `Args` struct, discovers input object files,
 //! and orchestrates the reader -> relocations -> writer pipeline
@@ -141,10 +141,10 @@ pub fn parse(allocator: Allocator, argv: []const []const u8) ArgsError!Args {
 /// so stdout remains reserved for a future "--print-map" / linker
 /// script mode.
 pub const HELP_TEXT =
-    \\zig-elf-linker - minimal static ELF linker for Linux x86-64
+    \\zelf - minimal static ELF linker for Linux x86-64
     \\
     \\USAGE:
-    \\  zig-elf-linker [options] INPUT...
+    \\  zelf [options] INPUT...
     \\
     \\OPTIONS:
     \\  -o, --output PATH    output executable path (default: a.out)
@@ -536,7 +536,7 @@ pub fn run(allocator: Allocator, argv: []const []const u8) RunError!u8 {
 
 test "parse: defaults with a single positional input" {
     const testing = std.testing;
-    const argv = [_][]const u8{ "zig-elf-linker", "foo.o" };
+    const argv = [_][]const u8{ "zelf", "foo.o" };
     var args = try parse(testing.allocator, &argv);
     defer args.deinit(testing.allocator);
 
@@ -1133,14 +1133,14 @@ test "run: --help returns 0 without touching the link pipeline" {
     const testing = std.testing;
     // Intentionally no positional inputs: run must short-circuit on
     // --help before calling link (which would fail on NoInputs).
-    const argv = [_][]const u8{ "zig-elf-linker", "--help" };
+    const argv = [_][]const u8{ "zelf", "--help" };
     const rc = try run(testing.allocator, &argv);
     try testing.expectEqual(@as(u8, 0), rc);
 }
 
 test "run: -h short form also returns 0" {
     const testing = std.testing;
-    const argv = [_][]const u8{ "zig-elf-linker", "-h" };
+    const argv = [_][]const u8{ "zelf", "-h" };
     const rc = try run(testing.allocator, &argv);
     try testing.expectEqual(@as(u8, 0), rc);
 }
